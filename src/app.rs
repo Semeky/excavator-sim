@@ -1,0 +1,207 @@
+//! Window lifecycle, input handling and animation timing.
+
+use crate::renderer::Renderer;
+use std::error::Error;
+use std::f32::consts::TAU;
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::{Key, NamedKey};
+use winit::window::{Window, WindowId};
+
+pub type AppError = Box<dyn Error + Send + Sync + 'static>;
+
+const WINDOW_TITLE: &str = concat!("SIMP Engine v", env!("CARGO_PKG_VERSION"));
+const INITIAL_WIDTH: u32 = 1280;
+const INITIAL_HEIGHT: u32 = 720;
+const MIN_WIDTH: f64 = 320.0;
+const MIN_HEIGHT: f64 = 180.0;
+const ROTATION_SPEED_RADIANS_PER_SECOND: f32 = 0.55;
+/// Starts with the +X and +Z faces equally turned toward the camera (a balanced 3/4 view).
+const INITIAL_ROTATION_RADIANS: f32 = -0.18;
+/// Avoids a large rotation jump after the window was occluded, minimized or the process stalled.
+const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
+
+#[derive(Default)]
+pub struct SimpApp {
+    window: Option<Arc<Window>>,
+    renderer: Option<Renderer>,
+    last_frame: Option<Instant>,
+    rotation_radians: f32,
+    occluded: bool,
+    fatal_error: Option<AppError>,
+}
+
+impl SimpApp {
+    pub fn new() -> Self {
+        Self {
+            rotation_radians: INITIAL_ROTATION_RADIANS,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the error that stopped the event loop, if any.
+    pub fn take_fatal_error(&mut self) -> Option<AppError> {
+        self.fatal_error.take()
+    }
+
+    fn initialize(&mut self, event_loop: &ActiveEventLoop) {
+        let attributes = Window::default_attributes()
+            .with_title(WINDOW_TITLE)
+            .with_inner_size(LogicalSize::new(
+                f64::from(INITIAL_WIDTH),
+                f64::from(INITIAL_HEIGHT),
+            ))
+            .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
+
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                self.fail(
+                    event_loop,
+                    format!("failed to create the application window: {error}").into(),
+                );
+                return;
+            }
+        };
+
+        let size = window.inner_size();
+        match Renderer::new(window.clone(), size.width, size.height) {
+            Ok(renderer) => {
+                self.window = Some(window.clone());
+                self.renderer = Some(renderer);
+                window.request_redraw();
+            }
+            Err(error) => self.fail(event_loop, error),
+        }
+    }
+
+    fn draw(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        let Some(window) = self
+            .window
+            .as_ref()
+            .filter(|window| window.id() == window_id)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+
+        // A minimized window has no drawable area. The swap chain keeps its last valid size
+        // until the platform reports a new non-zero Resized event.
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+
+        let now = Instant::now();
+        let delta_seconds = self
+            .last_frame
+            .map(|last_frame| now.duration_since(last_frame).as_secs_f32())
+            .unwrap_or(0.0)
+            .min(MAX_FRAME_DELTA_SECONDS);
+        self.last_frame = Some(now);
+        self.rotation_radians = (self.rotation_radians
+            + delta_seconds * ROTATION_SPEED_RADIANS_PER_SECOND)
+            .rem_euclid(TAU);
+
+        if let Err(error) = renderer.render(self.rotation_radians) {
+            match error {
+                wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                    // Rebuild the swap chain (and depth target if the size also changed).
+                    renderer.resize(size.width, size.height);
+                    window.request_redraw();
+                }
+                wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other => {
+                    // Transient acquisition failure: try again on the next redraw.
+                    window.request_redraw();
+                }
+                wgpu::SurfaceError::OutOfMemory => {
+                    self.fail(event_loop, "the graphics device ran out of memory".into());
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, event_loop: &ActiveEventLoop, error: AppError) {
+        eprintln!("SIMP Engine: fatal error: {error}");
+        self.renderer = None;
+        self.fatal_error = Some(error);
+        event_loop.exit();
+    }
+
+    fn is_escape_key(event: &KeyEvent) -> bool {
+        event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape)
+    }
+}
+
+impl ApplicationHandler for SimpApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            self.initialize(event_loop);
+        } else if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self
+            .window
+            .as_ref()
+            .is_none_or(|window| window.id() != window_id)
+        {
+            return;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } if Self::is_escape_key(&event) => {
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {
+                    renderer.resize(size.width, size.height);
+                    if size.width > 0 && size.height > 0 {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {
+                    let size = window.inner_size();
+                    renderer.resize(size.width, size.height);
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => self.draw(event_loop, window_id),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.occluded || self.renderer.is_none() {
+            return;
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+}

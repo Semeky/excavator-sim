@@ -1,0 +1,17 @@
+[package]
+name = "simp-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+description = "SIMP Engine — vertical slice #1: a minimal wgpu + winit cube renderer"
+publish = false
+
+[dependencies]
+bytemuck = { version = "1.24.0", features = ["derive"] }
+pollster = "0.4.0"
+wgpu = { version = "25.0.2", default-features = false, features = ["dx12", "gles", "metal", "vulkan", "wgsl"] }
+winit = "0.30.12"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
