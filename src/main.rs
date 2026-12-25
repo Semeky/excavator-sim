@@ -1,7 +1,10 @@
 mod app;
 mod cube;
+mod hud;
 mod math;
+mod physics;
 mod renderer;
+mod scene;
 
 use app::{AppError, SimpApp};
 use winit::event_loop::{ControlFlow, EventLoop};

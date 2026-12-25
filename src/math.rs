@@ -1,9 +1,9 @@
-//! Minimal right-handed linear algebra used by the renderer.
+//! Minimal right-handed linear algebra shared by the renderer and the physics core.
 //!
 //! Matrices are stored column-major and clip-space depth is in `0..=1`, as wgpu expects.
 
 use std::f32::consts::PI;
-use std::ops::{Mul, Sub};
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vec3 {
@@ -13,8 +13,18 @@ pub struct Vec3 {
 }
 
 impl Vec3 {
+    pub const ZERO: Self = Self::new(0.0, 0.0, 0.0);
+
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
         Self { x, y, z }
+    }
+
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+
+    pub fn length(self) -> f32 {
+        self.length_squared().sqrt()
     }
 
     pub fn dot(self, other: Self) -> f32 {
@@ -42,6 +52,34 @@ impl Vec3 {
             self.z * inverse_length,
         )
     }
+
+    /// Normalizes a vector, returning zero instead of NaN for input that is too short.
+    pub fn normalized_or_zero(self) -> Self {
+        let length_squared = self.length_squared();
+        if length_squared > 1.0e-12 {
+            self * length_squared.sqrt().recip()
+        } else {
+            Self::ZERO
+        }
+    }
+
+    pub fn component_mul(self, other: Self) -> Self {
+        Self::new(self.x * other.x, self.y * other.y, self.z * other.z)
+    }
+}
+
+impl Add for Vec3 {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self::Output {
+        Self::new(self.x + rhs.x, self.y + rhs.y, self.z + rhs.z)
+    }
+}
+
+impl AddAssign for Vec3 {
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
 }
 
 impl Sub for Vec3 {
@@ -49,6 +87,122 @@ impl Sub for Vec3 {
 
     fn sub(self, rhs: Self) -> Self::Output {
         Self::new(self.x - rhs.x, self.y - rhs.y, self.z - rhs.z)
+    }
+}
+
+impl SubAssign for Vec3 {
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
+    }
+}
+
+impl Mul<f32> for Vec3 {
+    type Output = Self;
+
+    fn mul(self, rhs: f32) -> Self::Output {
+        Self::new(self.x * rhs, self.y * rhs, self.z * rhs)
+    }
+}
+
+impl Mul<Vec3> for f32 {
+    type Output = Vec3;
+
+    fn mul(self, rhs: Vec3) -> Self::Output {
+        rhs * self
+    }
+}
+
+impl Div<f32> for Vec3 {
+    type Output = Self;
+
+    fn div(self, rhs: f32) -> Self::Output {
+        Self::new(self.x / rhs, self.y / rhs, self.z / rhs)
+    }
+}
+
+impl Neg for Vec3 {
+    type Output = Self;
+
+    fn neg(self) -> Self::Output {
+        Self::new(-self.x, -self.y, -self.z)
+    }
+}
+
+/// Unit quaternion describing an orientation in a right-handed coordinate system.
+///
+/// Multiplying `a * b` applies `b` first and then `a`, matching `Mat4`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quat {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+impl Quat {
+    pub const IDENTITY: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+
+    pub fn from_axis_angle(axis: Vec3, angle_radians: f32) -> Self {
+        let half_angle = angle_radians * 0.5;
+        let (sin, cos) = half_angle.sin_cos();
+        Self {
+            x: axis.x * sin,
+            y: axis.y * sin,
+            z: axis.z * sin,
+            w: cos,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        let length_squared = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
+        debug_assert!(
+            length_squared > 0.0,
+            "cannot normalize a zero-length quaternion"
+        );
+        let inverse_length = length_squared.sqrt().recip();
+        Self {
+            x: self.x * inverse_length,
+            y: self.y * inverse_length,
+            z: self.z * inverse_length,
+            w: self.w * inverse_length,
+        }
+    }
+
+    pub fn conjugate(self) -> Self {
+        Self {
+            x: -self.x,
+            y: -self.y,
+            z: -self.z,
+            w: self.w,
+        }
+    }
+
+    /// Rotates a vector by this unit quaternion using the optimized `v' = v + 2q x (q x v + w v)`.
+    pub fn rotate_vec(self, vector: Vec3) -> Vec3 {
+        let imaginary = Vec3::new(self.x, self.y, self.z);
+        let twice_cross = imaginary.cross(vector) * 2.0;
+        vector + twice_cross * self.w + imaginary.cross(twice_cross)
+    }
+}
+
+impl Mul for Quat {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self::Output {
+        let lhs_vector = Vec3::new(self.x, self.y, self.z);
+        let rhs_vector = Vec3::new(rhs.x, rhs.y, rhs.z);
+        let vector = rhs_vector * self.w + lhs_vector * rhs.w + lhs_vector.cross(rhs_vector);
+        Self {
+            x: vector.x,
+            y: vector.y,
+            z: vector.z,
+            w: self.w * rhs.w - lhs_vector.dot(rhs_vector),
+        }
     }
 }
 
@@ -62,25 +216,32 @@ impl Mat4 {
         self.columns
     }
 
-    pub fn rotation_x(angle_radians: f32) -> Self {
-        let (sin, cos) = angle_radians.sin_cos();
+    /// Builds `T * R * S` from a unit quaternion, a translation and per-axis scale.
+    pub fn from_trs(rotation: Quat, translation: Vec3, scale: Vec3) -> Self {
+        let x_axis = rotation.rotate_vec(Vec3::new(scale.x, 0.0, 0.0));
+        let y_axis = rotation.rotate_vec(Vec3::new(0.0, scale.y, 0.0));
+        let z_axis = rotation.rotate_vec(Vec3::new(0.0, 0.0, scale.z));
         Self {
             columns: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, cos, sin, 0.0],
-                [0.0, -sin, cos, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
+                [x_axis.x, x_axis.y, x_axis.z, 0.0],
+                [y_axis.x, y_axis.y, y_axis.z, 0.0],
+                [z_axis.x, z_axis.y, z_axis.z, 0.0],
+                [translation.x, translation.y, translation.z, 1.0],
             ],
         }
     }
 
-    pub fn rotation_y(angle_radians: f32) -> Self {
-        let (sin, cos) = angle_radians.sin_cos();
+    /// The inverse-transpose of the upper 3x3 of `R * S`, with the last column left at zero.
+    /// For `R * diag(scale)` this is simply `R * diag(1 / scale)`.
+    pub fn normal_matrix(rotation: Quat, scale: Vec3) -> Self {
+        let x_axis = rotation.rotate_vec(Vec3::new(scale.x.recip(), 0.0, 0.0));
+        let y_axis = rotation.rotate_vec(Vec3::new(0.0, scale.y.recip(), 0.0));
+        let z_axis = rotation.rotate_vec(Vec3::new(0.0, 0.0, scale.z.recip()));
         Self {
             columns: [
-                [cos, 0.0, -sin, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [sin, 0.0, cos, 0.0],
+                [x_axis.x, x_axis.y, x_axis.z, 0.0],
+                [y_axis.x, y_axis.y, y_axis.z, 0.0],
+                [z_axis.x, z_axis.y, z_axis.z, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ],
         }
@@ -168,7 +329,7 @@ impl Mul<[f32; 4]> for Mat4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f32::consts::{FRAC_PI_2, PI};
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
     fn assert_close(actual: f32, expected: f32) {
         assert!(
@@ -199,8 +360,62 @@ mod tests {
     }
 
     #[test]
+    fn quaternion_rotations_match_matrix_rotations() {
+        let quaternion = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), FRAC_PI_2);
+        let rotation = Mat4::from_trs(quaternion, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+        let point = Vec3::new(1.0, 0.0, 0.0);
+        let by_matrix = rotation * [point.x, point.y, point.z, 1.0];
+
+        assert_array_close(by_matrix, [0.0, 0.0, -1.0, 1.0]);
+        let rotated = quaternion.rotate_vec(point);
+        assert_close(rotated.x, 0.0);
+        assert_close(rotated.y, 0.0);
+        assert_close(rotated.z, -1.0);
+    }
+
+    #[test]
+    fn quaternion_multiply_applies_the_right_rotation_first() {
+        let yaw = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), FRAC_PI_2);
+        let roll = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), FRAC_PI_2);
+        let point = Vec3::new(1.0, 0.0, 0.0);
+        let combined = yaw * roll;
+
+        assert_close(combined.rotate_vec(point).y, 0.0);
+        assert_close(combined.rotate_vec(point).z, -1.0);
+        assert_close((yaw * yaw).rotate_vec(point).x, -1.0);
+    }
+
+    #[test]
+    fn trs_and_normal_matrices_handle_scale_and_rotation() {
+        let rotation = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), FRAC_PI_4).normalized();
+        let translation = Vec3::new(2.0, -1.0, 4.0);
+        let scale = Vec3::new(2.0, 3.0, 4.0);
+        let model = Mat4::from_trs(rotation, translation, scale);
+        let world = model * [1.0, 1.0, -1.0, 1.0];
+        let expected = rotation.rotate_vec(Vec3::new(2.0, 3.0, -4.0)) + translation;
+
+        assert_close(world[0], expected.x);
+        assert_close(world[1], expected.y);
+        assert_close(world[2], expected.z);
+        assert_close(world[3], 1.0);
+
+        let normals = Mat4::normal_matrix(rotation, scale);
+        let local_up = [0.0, 1.0, 0.0, 0.0];
+        let transformed = normals * local_up;
+        let expected_normal = rotation.rotate_vec(Vec3::new(0.0, 1.0 / 3.0, 0.0));
+        assert_close(transformed[0], expected_normal.x);
+        assert_close(transformed[1], expected_normal.y);
+        assert_close(transformed[2], expected_normal.z);
+        assert_close(transformed[3], 0.0);
+    }
+
+    #[test]
     fn matrix_multiply_applies_the_right_matrix_first() {
-        let rotation = Mat4::rotation_y(FRAC_PI_2);
+        let rotation = Mat4::from_trs(
+            Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), FRAC_PI_2),
+            Vec3::ZERO,
+            Vec3::new(1.0, 1.0, 1.0),
+        );
         let point = [1.0, 0.0, 0.0, 1.0];
 
         assert_array_close(rotation * point, [0.0, 0.0, -1.0, 1.0]);

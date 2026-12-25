@@ -1,8 +1,10 @@
-//! Window lifecycle, input handling and animation timing.
+//! Window lifecycle, input handling, fixed physics stepping and FPS measurement.
 
+use crate::hud::FpsCounter;
+use crate::physics::{FixedTimestep, DEFAULT_FIXED_DT, DEFAULT_MAX_FRAME_DELTA_SECONDS};
 use crate::renderer::Renderer;
+use crate::scene::Scene;
 use std::error::Error;
-use std::f32::consts::TAU;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -19,28 +21,24 @@ const INITIAL_WIDTH: u32 = 1280;
 const INITIAL_HEIGHT: u32 = 720;
 const MIN_WIDTH: f64 = 320.0;
 const MIN_HEIGHT: f64 = 180.0;
-const ROTATION_SPEED_RADIANS_PER_SECOND: f32 = 0.55;
-/// Starts with the +X and +Z faces equally turned toward the camera (a balanced 3/4 view).
-const INITIAL_ROTATION_RADIANS: f32 = -0.18;
-/// Avoids a large rotation jump after the window was occluded, minimized or the process stalled.
-const MAX_FRAME_DELTA_SECONDS: f32 = 0.1;
+/// Avoids a large physics catch-up burst after the window was occluded or the process stalled.
+const MAX_FRAME_DELTA_SECONDS: f32 = DEFAULT_MAX_FRAME_DELTA_SECONDS;
 
 #[derive(Default)]
 pub struct SimpApp {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
+    scene: Scene,
     last_frame: Option<Instant>,
-    rotation_radians: f32,
+    physics_clock: FixedTimestep,
+    fps_counter: FpsCounter,
     occluded: bool,
     fatal_error: Option<AppError>,
 }
 
 impl SimpApp {
     pub fn new() -> Self {
-        Self {
-            rotation_radians: INITIAL_ROTATION_RADIANS,
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// Returns the error that stopped the event loop, if any.
@@ -106,11 +104,13 @@ impl SimpApp {
             .unwrap_or(0.0)
             .min(MAX_FRAME_DELTA_SECONDS);
         self.last_frame = Some(now);
-        self.rotation_radians = (self.rotation_radians
-            + delta_seconds * ROTATION_SPEED_RADIANS_PER_SECOND)
-            .rem_euclid(TAU);
+        let world = &mut self.scene.world;
+        self.physics_clock
+            .advance(delta_seconds, || world.step(DEFAULT_FIXED_DT));
+        let fps = self.fps_counter.record_frame(now);
+        let scale_factor = window.scale_factor();
 
-        if let Err(error) = renderer.render(self.rotation_radians) {
+        if let Err(error) = renderer.render(&self.scene, fps, scale_factor) {
             match error {
                 wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
                     // Rebuild the swap chain (and depth target if the size also changed).
@@ -145,6 +145,7 @@ impl ApplicationHandler for SimpApp {
         if self.window.is_none() {
             self.initialize(event_loop);
         } else if let Some(window) = &self.window {
+            self.last_frame = None;
             window.request_redraw();
         }
     }
@@ -185,7 +186,10 @@ impl ApplicationHandler for SimpApp {
             }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
-                if !occluded {
+                if occluded {
+                    // Rendering and physics pause while hidden; do not catch up on resume.
+                    self.last_frame = None;
+                } else {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }

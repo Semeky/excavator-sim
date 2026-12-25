@@ -3,7 +3,7 @@ name = "simp-engine"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.84"
-description = "SIMP Engine — vertical slice #1: a minimal wgpu + winit cube renderer"
+description = "SIMP Engine — custom wgpu renderer and 3D rigid-body physics with fixed-step simulation"
 publish = false
 
 [dependencies]
