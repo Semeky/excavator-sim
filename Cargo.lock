@@ -1450,8 +1450,18 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "pollster",
+ "simp-particles",
  "wgpu",
  "winit",
+]
+
+[[package]]
+name = "simp-particles"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "wgpu",
 ]
 
 [[package]]

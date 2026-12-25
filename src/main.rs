@@ -2,9 +2,11 @@ mod app;
 mod cube;
 mod hud;
 mod math;
+mod particles;
 mod physics;
 mod renderer;
 mod scene;
+mod sphere;
 
 use app::{AppError, SimpApp};
 use winit::event_loop::{ControlFlow, EventLoop};

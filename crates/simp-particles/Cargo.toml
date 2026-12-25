@@ -1,0 +1,23 @@
+[package]
+name = "simp-particles"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+description = "CPU/GPU soft-sphere DEM particle physics for SIMP Engine"
+publish = false
+
+[features]
+default = []
+gpu = ["dep:wgpu"]
+
+[dependencies]
+bytemuck = { version = "1.24.0", features = ["derive"] }
+wgpu = { version = "25.0.2", default-features = false, features = ["dx12", "gles", "metal", "vulkan", "wgsl"], optional = true }
+
+[dev-dependencies]
+pollster = "0.4.0"
+
+[[example]]
+name = "gpu_bench"
+path = "examples/gpu_bench.rs"
+required-features = ["gpu"]

@@ -4,8 +4,11 @@
 use crate::cube::{cube_geometry, CubeVertex, HALF_EXTENT, INDEX_COUNT};
 use crate::hud::{build_fps_vertices, UiVertex};
 use crate::math::{Mat4, Vec3};
-use crate::scene::Scene;
+use crate::particles::ParticleRenderSource;
+use crate::scene::{RenderBox, Scene};
+use crate::sphere::sphere_geometry;
 use bytemuck::{Pod, Zeroable};
+use simp_particles::Particle;
 use std::error::Error;
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -27,6 +30,9 @@ const FPS_SHADOW_SRGB: [u8; 3] = [0x08, 0x0B, 0x0F];
 const CAMERA_EYE: Vec3 = Vec3::new(5.6, 4.5, 7.9);
 const CAMERA_TARGET: Vec3 = Vec3::new(0.0, 2.7, 0.0);
 const CAMERA_UP: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+// The particle heap is lower and wider than the rigid-body stack, so it gets a closer view.
+const PARTICLE_CAMERA_EYE: Vec3 = Vec3::new(4.2, 3.2, 5.8);
+const PARTICLE_CAMERA_TARGET: Vec3 = Vec3::new(0.0, 1.05, 0.0);
 const VERTICAL_FOV_RADIANS: f32 = 40.0 * std::f32::consts::PI / 180.0;
 const Z_NEAR: f32 = 0.1;
 const Z_FAR: f32 = 100.0;
@@ -38,6 +44,7 @@ const LIGHT_INTENSITY: f32 = 1.6;
 
 const INITIAL_INSTANCE_CAPACITY: usize = 8;
 const INITIAL_UI_VERTEX_CAPACITY: usize = 8192;
+const INITIAL_CPU_PARTICLE_CAPACITY: usize = 4096;
 
 /// Uniform block shared with `src/shaders/cube.wgsl`.
 /// One matrix (64 bytes) plus two vec4 values (32 bytes), 16-byte aligned.
@@ -98,6 +105,7 @@ pub struct Renderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     world_pipeline: wgpu::RenderPipeline,
+    particle_pipeline: wgpu::RenderPipeline,
     ui_pipeline: wgpu::RenderPipeline,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -105,6 +113,12 @@ pub struct Renderer {
     scene_bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
+    particle_bind_group_layout: wgpu::BindGroupLayout,
+    sphere_vertex_buffer: wgpu::Buffer,
+    sphere_index_buffer: wgpu::Buffer,
+    sphere_index_count: u32,
+    cpu_particle_buffer: wgpu::Buffer,
+    cpu_particle_capacity: usize,
     ui_vertex_buffer: wgpu::Buffer,
     ui_vertex_capacity: usize,
     depth_view: wgpu::TextureView,
@@ -184,6 +198,10 @@ impl Renderer {
             label: Some("HUD overlay shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/ui.wgsl").into()),
         });
+        let particle_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Instanced soil-particle shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/particle.wgsl").into()),
+        });
 
         let scene_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -215,11 +233,31 @@ impl Renderer {
                 resource: scene_uniform_buffer.as_entire_binding(),
             }],
         });
+        let particle_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Particle storage bind group layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
 
         let world_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("World pipeline layout"),
                 bind_group_layouts: &[&scene_bind_group_layout],
+                push_constant_ranges: &[],
+            });
+        let particle_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Particle pipeline layout"),
+                bind_group_layouts: &[&scene_bind_group_layout, &particle_bind_group_layout],
                 push_constant_ranges: &[],
             });
         let ui_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -267,6 +305,51 @@ impl Renderer {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &world_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
+        let sphere_vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: size_of::<CubeVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &CUBE_VERTEX_ATTRIBUTES,
+        };
+        let particle_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Instanced sphere particle pipeline"),
+            layout: Some(&particle_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &particle_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[sphere_vertex_layout],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &particle_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -329,6 +412,18 @@ impl Renderer {
             contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
+        let (sphere_vertices, sphere_indices) = sphere_geometry();
+        let sphere_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Particle sphere vertex buffer"),
+            contents: bytemuck::cast_slice(&sphere_vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let sphere_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Particle sphere index buffer"),
+            contents: bytemuck::cast_slice(&sphere_indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let sphere_index_count = sphere_indices.len() as u32;
 
         let instance_buffer = create_dynamic_vertex_buffer(
             &device,
@@ -341,6 +436,12 @@ impl Renderer {
             "HUD vertex buffer",
             INITIAL_UI_VERTEX_CAPACITY,
             size_of::<UiVertex>() as u64,
+        );
+        let cpu_particle_buffer = create_dynamic_storage_buffer(
+            &device,
+            "CPU particle storage buffer",
+            INITIAL_CPU_PARTICLE_CAPACITY,
+            size_of::<Particle>() as u64,
         );
 
         let background = srgb_u8_to_linear(BACKGROUND_SRGB);
@@ -369,6 +470,7 @@ impl Renderer {
             queue,
             config,
             world_pipeline,
+            particle_pipeline,
             ui_pipeline,
             vertex_buffer,
             index_buffer,
@@ -376,6 +478,12 @@ impl Renderer {
             scene_bind_group,
             instance_buffer,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            particle_bind_group_layout,
+            sphere_vertex_buffer,
+            sphere_index_buffer,
+            sphere_index_count,
+            cpu_particle_buffer,
+            cpu_particle_capacity: INITIAL_CPU_PARTICLE_CAPACITY,
             ui_vertex_buffer,
             ui_vertex_capacity: INITIAL_UI_VERTEX_CAPACITY,
             depth_view,
@@ -384,6 +492,14 @@ impl Renderer {
             fps_text_linear,
             fps_shadow_linear,
         })
+    }
+
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
     }
 
     /// Reconfigures the swap chain and recreates the depth buffer at the new physical size.
@@ -544,6 +660,180 @@ impl Renderer {
         Ok(())
     }
 
+    /// Draws the particle demo: optional static boxes, instanced sphere grains and the HUD.
+    ///
+    /// CPU particles are uploaded into a renderer-owned storage buffer. GPU particles are
+    /// already in the compute storage buffer, so the same buffer is bound read-only for the
+    /// vertex stage and no readback or per-frame instance upload is needed.
+    pub fn render_particles(
+        &mut self,
+        source: ParticleRenderSource<'_>,
+        boxes: &[RenderBox],
+        fps: Option<u32>,
+        scale_factor: f64,
+    ) -> Result<(), wgpu::SurfaceError> {
+        let frame = self.surface.get_current_texture()?;
+        let output_view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let aspect_ratio = self.config.width as f32 / self.config.height as f32;
+        let projection = Mat4::perspective_rh(VERTICAL_FOV_RADIANS, aspect_ratio, Z_NEAR, Z_FAR);
+        let view = Mat4::look_at_rh(PARTICLE_CAMERA_EYE, PARTICLE_CAMERA_TARGET, CAMERA_UP);
+        let view_proj = projection * view;
+        let light_direction = LIGHT_DIRECTION.normalized();
+        let scene_uniform = SceneUniform {
+            view_proj: view_proj.to_cols_array(),
+            light_direction: [light_direction.x, light_direction.y, light_direction.z, 0.0],
+            light_color: [
+                LIGHT_COLOR[0],
+                LIGHT_COLOR[1],
+                LIGHT_COLOR[2],
+                LIGHT_INTENSITY,
+            ],
+        };
+        self.queue.write_buffer(
+            &self.scene_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&scene_uniform),
+        );
+
+        let instances = box_instances(boxes);
+        let instance_count = instances.len();
+        if instance_count > 0 {
+            self.ensure_instance_capacity(instance_count);
+            self.queue
+                .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
+        }
+
+        let particle_bind_group = match source {
+            ParticleRenderSource::Cpu(particles) => {
+                let count = particles.len() as u32;
+                if !particles.is_empty() {
+                    self.ensure_cpu_particle_capacity(particles.len());
+                    self.queue.write_buffer(
+                        &self.cpu_particle_buffer,
+                        0,
+                        bytemuck::cast_slice(particles),
+                    );
+                }
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("CPU particle storage bind group"),
+                    layout: &self.particle_bind_group_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.cpu_particle_buffer.as_entire_binding(),
+                    }],
+                });
+                (bind_group, count)
+            }
+            ParticleRenderSource::Gpu { buffer, count } => {
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("GPU particle storage bind group"),
+                    layout: &self.particle_bind_group_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buffer.as_entire_binding(),
+                    }],
+                });
+                (bind_group, count)
+            }
+        };
+
+        let ui_vertices = build_fps_vertices(
+            fps,
+            self.config.width,
+            self.config.height,
+            scale_factor,
+            self.fps_text_linear,
+            self.fps_shadow_linear,
+        );
+        let ui_vertex_count = ui_vertices.len();
+        if ui_vertex_count > 0 {
+            self.ensure_ui_vertex_capacity(ui_vertex_count);
+            self.queue.write_buffer(
+                &self.ui_vertex_buffer,
+                0,
+                bytemuck::cast_slice(&ui_vertices),
+            );
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("SIMP particle frame encoder"),
+            });
+        {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Particle world pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(self.clear_color),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+
+            if instance_count > 0 {
+                render_pass.set_pipeline(&self.world_pipeline);
+                render_pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+                render_pass
+                    .set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                render_pass.draw_indexed(0..INDEX_COUNT, 0, 0..instance_count as u32);
+            }
+
+            if particle_bind_group.1 > 0 {
+                render_pass.set_pipeline(&self.particle_pipeline);
+                render_pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                render_pass.set_bind_group(1, &particle_bind_group.0, &[]);
+                render_pass.set_vertex_buffer(0, self.sphere_vertex_buffer.slice(..));
+                render_pass.set_index_buffer(
+                    self.sphere_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                render_pass.draw_indexed(0..self.sphere_index_count, 0, 0..particle_bind_group.1);
+            }
+        }
+
+        if ui_vertex_count > 0 {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Particle HUD pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            render_pass.set_pipeline(&self.ui_pipeline);
+            render_pass.set_vertex_buffer(0, self.ui_vertex_buffer.slice(..));
+            render_pass.draw(0..ui_vertex_count as u32, 0..1);
+        }
+
+        self.queue.submit(Some(encoder.finish()));
+        frame.present();
+        Ok(())
+    }
+
     fn ensure_instance_capacity(&mut self, required: usize) {
         if required <= self.instance_capacity {
             return;
@@ -571,6 +861,22 @@ impl Renderer {
         );
         self.ui_vertex_capacity = new_capacity;
     }
+
+    fn ensure_cpu_particle_capacity(&mut self, required: usize) {
+        if required <= self.cpu_particle_capacity {
+            return;
+        }
+        let new_capacity = required
+            .next_power_of_two()
+            .max(INITIAL_CPU_PARTICLE_CAPACITY);
+        self.cpu_particle_buffer = create_dynamic_storage_buffer(
+            &self.device,
+            "CPU particle storage buffer",
+            new_capacity,
+            size_of::<Particle>() as u64,
+        );
+        self.cpu_particle_capacity = new_capacity;
+    }
 }
 
 fn create_dynamic_vertex_buffer(
@@ -585,6 +891,37 @@ fn create_dynamic_vertex_buffer(
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
+}
+
+fn create_dynamic_storage_buffer(
+    device: &wgpu::Device,
+    label: &str,
+    capacity: usize,
+    element_size: u64,
+) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (capacity as u64) * element_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn box_instances(boxes: &[RenderBox]) -> Vec<InstanceRaw> {
+    boxes
+        .iter()
+        .map(|render_box| {
+            let scale = render_box.half_extents / HALF_EXTENT;
+            let model = Mat4::from_trs(render_box.orientation, render_box.center, scale);
+            let normal_matrix = Mat4::normal_matrix(render_box.orientation, scale);
+            let albedo = render_box.albedo_srgb.map(srgb_u8_to_linear);
+            InstanceRaw {
+                model: model.to_cols_array(),
+                normal_matrix: normal_matrix.to_cols_array(),
+                albedo: [albedo[0], albedo[1], albedo[2], 1.0],
+            }
+        })
+        .collect()
 }
 
 fn request_adapter(

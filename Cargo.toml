@@ -3,11 +3,16 @@ name = "simp-engine"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.84"
-description = "SIMP Engine — custom wgpu renderer and 3D rigid-body physics with fixed-step simulation"
+description = "SIMP Engine — custom wgpu renderer, rigid bodies and CPU/GPU DEM particles"
 publish = false
+
+[workspace]
+members = ["crates/simp-particles"]
+resolver = "2"
 
 [dependencies]
 bytemuck = { version = "1.24.0", features = ["derive"] }
+simp-particles = { path = "crates/simp-particles", features = ["gpu"] }
 pollster = "0.4.0"
 wgpu = { version = "25.0.2", default-features = false, features = ["dx12", "gles", "metal", "vulkan", "wgsl"] }
 winit = "0.30.12"
