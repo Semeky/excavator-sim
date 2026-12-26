@@ -62,10 +62,11 @@ const SOIL_SURFACE_SPLAT_RADIUS: f32 = 0.105;
 const SOIL_SURFACE_TOP_FRACTION: f32 = 0.15;
 const SOIL_SURFACE_MAX_SPEED: f32 = 0.5;
 /// The renderer-only soil skin waits until the debris of a reset scene has landed. Fast
-/// falling grains are already rejected by `SOIL_SURFACE_MAX_SPEED`, but at the apex of a
-/// short launch a whole clod can be momentarily slow while still in the air; splatting it
-/// then would wrap the airborne clod in a floating sheet with vertical sides.
-const SOIL_SURFACE_SETTLE_SECONDS: f32 = 0.75;
+/// falling grains are already rejected by `SOIL_SURFACE_MAX_SPEED`, but at the apex of the
+/// 1.20 m launch the whole clod is momentarily slow while still in the air, and the first
+/// moments of radial breakup contain near-stationary clumps above the spreading heap.
+/// Splatting either moment would draw floating sheet-like spires over the scene.
+const SOIL_SURFACE_SETTLE_SECONDS: f32 = 3.0;
 const SOIL_SURFACE_VERTEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE * 6;
 
 /// One LOD level is a pair of smooth-sphere segments; level 0 is the full mesh.

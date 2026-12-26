@@ -46,11 +46,12 @@ const RELAXED_SEPARATION_FACTOR: f32 = 2.02;
 const RELAXATION_SWEEPS: usize = 64;
 /// Apex height of the lowest grain surface above the floor. The clod is launched upward
 /// from `LAUNCH_BASE_GAP` with exactly the speed that gives this apex, so the impact speed
-/// and energy equal those of a free drop from `DROP_GAP`, but the flight is twice as long
-/// and the bonded volume is easier to see in motion.
-const DROP_GAP: f32 = 0.18;
-/// Gap between the lowest grain surface and the floor at the first simulated frame.
-const LAUNCH_BASE_GAP: f32 = 0.03;
+/// and energy equal those of a free drop from `DROP_GAP`. The upward launch makes the
+/// flight visibly longer and gives the viewer time to see the bonded volume in motion.
+const DROP_GAP: f32 = 1.20;
+/// Gap between the lowest grain surface and the floor at the first simulated frame. The
+/// clod starts well above the floor, then rises another 0.60 m to its 1.20 m apex.
+const LAUNCH_BASE_GAP: f32 = 0.60;
 
 /// The twelve nearest-neighbour offsets of an FCC lattice in half-cell units.
 const FCC_NEIGHBOURS: [[i32; 3]; 12] = [
@@ -458,6 +459,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clod_starts_high_and_is_thrown_to_a_clearly_higher_apex() {
+        let clod = cohesive_clod(128, 0.065, &SoilMaterial::DRY_SOIL, 0.0);
+        let lowest_surface = clod
+            .particles
+            .iter()
+            .map(|particle| particle.position[1] - particle.radius)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            (lowest_surface - LAUNCH_BASE_GAP).abs() < 1.0e-5,
+            "unexpected start height: {lowest_surface}, wanted {LAUNCH_BASE_GAP}"
+        );
+        let mean_velocity = clod.particles.iter().fold([0.0_f32; 3], |sum, particle| {
+            [
+                sum[0] + particle.velocity[0],
+                sum[1] + particle.velocity[1],
+                sum[2] + particle.velocity[2],
+            ]
+        });
+        let mean_velocity = scale(mean_velocity, 1.0 / clod.particles.len() as f32);
+        let apex = LAUNCH_BASE_GAP + mean_velocity[1].powi(2) / (2.0 * 9.81);
+        assert!(
+            (apex - DROP_GAP).abs() < 1.0e-4,
+            "apex {apex} does not match the configured drop height {DROP_GAP}"
+        );
+        assert!(
+            lowest_surface >= 0.5 && apex >= 1.0,
+            "the interactive clod should start and fall from a clearly visible height"
+        );
     }
 
     #[test]

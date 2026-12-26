@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn bonded_clod_stays_intact_in_flight_breaks_on_impact_and_settles_compact() {
+    fn bonded_clod_stays_intact_in_flight_breaks_on_high_drop_and_settles_into_wide_heap() {
         let material = ParticleMaterial::DRY_SOIL;
         let clod = cohesive_clod(384, 0.065, &material, 0.0);
         let total_bonds = clod.bonds.len();
@@ -1410,7 +1410,7 @@ mod tests {
             "the clod lost bonds during free flight"
         );
         assert!(
-            airborne.diagnostics().max_position[1] > 0.4,
+            airborne.diagnostics().max_position[1] > 1.0,
             "the flight phase did not stay airborne for the test"
         );
         let mut world =
@@ -1426,13 +1426,13 @@ mod tests {
         assert_eq!(
             world.solver().sleeping_count(),
             384,
-            "the broken, compact heap did not come to rest"
+            "the broken heap after the high drop did not come to rest"
         );
         let diagnostics = world.diagnostics();
         let width = diagnostics.max_position[0] - diagnostics.min_position[0];
         let depth = diagnostics.max_position[2] - diagnostics.min_position[2];
-        assert!(width > 0.5 && width < 5.0, "unexpected heap width {width}");
-        assert!(depth > 0.5 && depth < 5.0, "unexpected heap depth {depth}");
+        assert!(width > 0.5 && width < 10.0, "unexpected heap width {width}");
+        assert!(depth > 0.5 && depth < 10.0, "unexpected heap depth {depth}");
         assert!(
             diagnostics.max_position[1] < 0.7,
             "heap is too tall: {}",

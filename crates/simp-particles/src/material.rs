@@ -58,9 +58,9 @@ impl SoilMaterial {
         rolling_resistance: 0.18,
         linear_drag: 0.02,
         bond_modulus: 2_000_000.0,
-        bond_tensile_strength: 50_000.0,
-        bond_compressive_strength: 200_000.0,
-        bond_shear_strength: 25_000.0,
+        bond_tensile_strength: 70_000.0,
+        bond_compressive_strength: 280_000.0,
+        bond_shear_strength: 35_000.0,
         bond_damping: 0.30,
     };
 

@@ -1373,7 +1373,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_bonded_clod_breaks_on_impact_and_settles_compact() {
+    fn gpu_bonded_clod_breaks_on_high_drop_and_settles_into_wide_heap() {
         let Some((device, queue)) = test_device() else {
             eprintln!("no compute adapter; skipping GPU bonded impact test");
             return;
@@ -1422,7 +1422,7 @@ mod tests {
             .iter()
             .map(|particle| particle.position[1])
             .fold(0.0_f32, f32::max);
-        assert!(max_x - min_x > 0.5 && max_x - min_x < 5.0);
+        assert!(max_x - min_x > 0.5 && max_x - min_x < 10.0);
         assert!(max_y < 0.7, "GPU heap is too tall: {max_y}");
     }
 }
