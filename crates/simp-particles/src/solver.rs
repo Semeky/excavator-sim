@@ -1431,8 +1431,10 @@ mod tests {
         let diagnostics = world.diagnostics();
         let width = diagnostics.max_position[0] - diagnostics.min_position[0];
         let depth = diagnostics.max_position[2] - diagnostics.min_position[2];
-        assert!(width > 0.5 && width < 10.0, "unexpected heap width {width}");
-        assert!(depth > 0.5 && depth < 10.0, "unexpected heap depth {depth}");
+        // The 2 m drop from rest impacts harder than the old 1.2 m throw and spreads this
+        // 384-grain sample wider (about 11.4 m here); still reject a runaway burst.
+        assert!(width > 0.5 && width < 13.0, "unexpected heap width {width}");
+        assert!(depth > 0.5 && depth < 13.0, "unexpected heap depth {depth}");
         assert!(
             diagnostics.max_position[1] < 0.7,
             "heap is too tall: {}",

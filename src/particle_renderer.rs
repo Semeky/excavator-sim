@@ -61,13 +61,15 @@ const SOIL_SURFACE_CELL_SIZE: f32 =
 const SOIL_SURFACE_SPLAT_RADIUS: f32 = 0.105;
 const SOIL_SURFACE_TOP_FRACTION: f32 = 0.15;
 const SOIL_SURFACE_MAX_SPEED: f32 = 0.5;
-/// The renderer-only soil skin waits until the debris of a reset scene has landed. Fast
-/// falling grains are already rejected by `SOIL_SURFACE_MAX_SPEED`, but at the apex of the
-/// 1.20 m launch the whole clod is momentarily slow while still in the air, and the first
-/// moments of radial breakup contain near-stationary clumps above the spreading heap.
-/// Splatting either moment would draw floating sheet-like spires over the scene.
-const SOIL_SURFACE_SETTLE_SECONDS: f32 = 3.0;
+/// The renderer-only soil skin waits for the clod to come down from its 2 m start. During
+/// the fall and the first moments of breakup some grains are momentarily slow above the
+/// heap; splatting them would draw floating sheet-like spires over the scene.
+const SOIL_SURFACE_SETTLE_SECONDS: f32 = 1.25;
 const SOIL_SURFACE_VERTEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE * 6;
+
+fn soil_surface_ready(effect_time: f32) -> bool {
+    effect_time >= SOIL_SURFACE_SETTLE_SECONDS
+}
 
 /// One LOD level is a pair of smooth-sphere segments; level 0 is the full mesh.
 const SPHERE_LOD_SEGMENTS: [(u32, u32); PARTICLE_LOD_COUNT] = [(20, 10), (12, 6), (8, 4)];
@@ -889,7 +891,7 @@ impl ParticleGpuRenderer {
                 SOIL_SURFACE_TOP_FRACTION,
                 particle_count as f32,
                 SOIL_SURFACE_MAX_SPEED,
-                if self.effect_time >= SOIL_SURFACE_SETTLE_SECONDS {
+                if soil_surface_ready(self.effect_time) {
                     1.0
                 } else {
                     0.0
@@ -1629,6 +1631,19 @@ fn ground_instance_layout() -> wgpu::VertexBufferLayout<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soil_surface_waits_for_the_short_settle_delay() {
+        assert!(!soil_surface_ready(0.0));
+        assert!(!soil_surface_ready(SOIL_SURFACE_SETTLE_SECONDS - 0.01));
+        assert!(soil_surface_ready(SOIL_SURFACE_SETTLE_SECONDS));
+        const {
+            assert!(
+                SOIL_SURFACE_SETTLE_SECONDS <= 1.5,
+                "the soil skin should appear soon after impact, not after a multi-second pause"
+            );
+        }
+    }
 
     fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());

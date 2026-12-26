@@ -44,14 +44,9 @@ const MELT_AMPLITUDE: f32 = 0.28;
 const RELAXED_SEPARATION_FACTOR: f32 = 2.02;
 /// Maximum number of position-based overlap relaxation sweeps.
 const RELAXATION_SWEEPS: usize = 64;
-/// Apex height of the lowest grain surface above the floor. The clod is launched upward
-/// from `LAUNCH_BASE_GAP` with exactly the speed that gives this apex, so the impact speed
-/// and energy equal those of a free drop from `DROP_GAP`. The upward launch makes the
-/// flight visibly longer and gives the viewer time to see the bonded volume in motion.
-const DROP_GAP: f32 = 1.20;
 /// Gap between the lowest grain surface and the floor at the first simulated frame. The
-/// clod starts well above the floor, then rises another 0.60 m to its 1.20 m apex.
-const LAUNCH_BASE_GAP: f32 = 0.60;
+/// clod falls from rest from this height; it is not thrown upward before the drop.
+const START_GAP: f32 = 2.0;
 
 /// The twelve nearest-neighbour offsets of an FCC lattice in half-cell units.
 const FCC_NEIGHBOURS: [[i32; 3]; 12] = [
@@ -223,7 +218,7 @@ pub fn cohesive_clod(
         .iter()
         .map(|position| position[1])
         .fold(f32::INFINITY, f32::min);
-    let lift = floor_height + radius + LAUNCH_BASE_GAP - lowest;
+    let lift = floor_height + radius + START_GAP - lowest;
     for position in &mut rotated {
         position[1] += lift;
     }
@@ -234,8 +229,7 @@ pub fn cohesive_clod(
     // more rotational energy and throw broken fragments unrealistically far sideways.
     let spin_scale = (1_024.0_f32 / count as f32).cbrt().min(1.0);
     let angular = scale([0.46, 0.10, -0.30], spin_scale);
-    let launch_speed = (2.0 * 9.81 * (DROP_GAP - LAUNCH_BASE_GAP)).max(0.0).sqrt();
-    let linear = [0.10, launch_speed, 0.05];
+    let linear = [0.10, 0.0, 0.05];
     let mut particles = Vec::with_capacity(count);
     for (index, position) in rotated.iter().enumerate() {
         let mut particle = Particle::from_material(*position, radius, material)
@@ -462,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn clod_starts_high_and_is_thrown_to_a_clearly_higher_apex() {
+    fn clod_starts_two_metres_above_the_floor_and_falls_from_rest() {
         let clod = cohesive_clod(128, 0.065, &SoilMaterial::DRY_SOIL, 0.0);
         let lowest_surface = clod
             .particles
@@ -470,8 +464,8 @@ mod tests {
             .map(|particle| particle.position[1] - particle.radius)
             .fold(f32::INFINITY, f32::min);
         assert!(
-            (lowest_surface - LAUNCH_BASE_GAP).abs() < 1.0e-5,
-            "unexpected start height: {lowest_surface}, wanted {LAUNCH_BASE_GAP}"
+            (lowest_surface - START_GAP).abs() < 1.0e-5,
+            "unexpected start height: {lowest_surface}, wanted {START_GAP}"
         );
         let mean_velocity = clod.particles.iter().fold([0.0_f32; 3], |sum, particle| {
             [
@@ -481,14 +475,14 @@ mod tests {
             ]
         });
         let mean_velocity = scale(mean_velocity, 1.0 / clod.particles.len() as f32);
-        let apex = LAUNCH_BASE_GAP + mean_velocity[1].powi(2) / (2.0 * 9.81);
         assert!(
-            (apex - DROP_GAP).abs() < 1.0e-4,
-            "apex {apex} does not match the configured drop height {DROP_GAP}"
+            mean_velocity[1].abs() < 1.0e-5,
+            "the clod should fall from rest, mean vertical velocity is {}",
+            mean_velocity[1]
         );
         assert!(
-            lowest_surface >= 0.5 && apex >= 1.0,
-            "the interactive clod should start and fall from a clearly visible height"
+            (lowest_surface - 2.0).abs() < 1.0e-5,
+            "the interactive clod should start two metres above the floor"
         );
     }
 

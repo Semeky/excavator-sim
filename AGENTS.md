@@ -24,13 +24,13 @@
   контактные тела проверяются тестами и доступны через CPU и GPU API. Экспериментальная
   сцена с ковшом удалена, клавиша **4** не назначена. ECS, ассет-пайплайна,
   внешней физической библиотеки, UI-фреймворка, звука и сети здесь намеренно нет.
-- 111 обычных тестов и 2 больших `#[ignore]`-теста (старые свободные кучи CPU 3072 и
+- 112 обычных тестов и 2 больших `#[ignore]`-теста (старые свободные кучи CPU 3072 и
   GPU 12 288 частиц без связей). Связный грунт проверяют обычные тесты: единичные пары,
   свободный полёт, удар/сон CPU-комка из 384 частиц и GPU-комка из 512 частиц.
   GPU-тесты создают headless-адаптер, если он есть, и пропускаются без него;
   `cargo test -p simp-particles` без `--features gpu` компилирует только CPU-ядро.
-- Визуально проверено на Windows 11 с release-сборкой на Vulkan (GTX 1070): неровный
-  связный комок в полёте, удар/разлёт/пыль, осевшая куча, CPU-режим, переключение режимов
+- Визуально проверено на Windows 11 с release-сборкой на Vulkan (GTX 1070): падение
+  связного комка с 2.0 м, удар/разлёт/пыль, появление корки через 1.25 с и осевшая куча, CPU-режим, переключение режимов
   и Esc. Linux и macOS не проверялись; не заявляй об их проверке без фактического запуска.
 - CI не настроен: все проверки запускай локально.
 
@@ -42,7 +42,7 @@
 cargo run --release --locked                                            # приложение, по умолчанию GPU-комок
 cargo fmt --all -- --check                                              # форматирование
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked                          # 111 обычных тестов
+cargo test --workspace --all-features --locked                          # 112 обычных тестов
 cargo test --release -p simp-particles --all-features --locked -- --ignored
 cargo build --release --locked                                          # release-сборка
 cargo run --release -p simp-particles --example clod_bench -- 1024 6 dry_soil
@@ -76,7 +76,7 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `src/sphere.rs` | `sphere_geometry_with`: UV-сфера с настраиваемой тессиляцией для трёх LOD; `rock_geometry`: гранёная икосфера с плоскими нормалями и общей радиальной функцией для трёх LOD. Старые `sphere_geometry` и константы 20×10 оставлены под `cfg(test)`. |
 | `src/scene.rs` | Демо-сцена: `World`, три куба, плоскость, цвета, `Scene::render_boxes()`. Здесь меняют стартовые позы и визуальную палитру. |
 | `src/renderer.rs` | `wgpu`: surface, adapter/device, depth-текстура и её копия для мягкой пыли, пайплайны кубов и HUD. API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов, `render_particles(source, boxes, …)` и `reset_particle_effects()`. Вся визуализация частиц делегирована `ParticleGpuRenderer`; здесь общие `InstanceRaw`/vertex-атрибуты и `box_instances`. |
-| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли и предыдущих скоростей. Дополнительно строит визуальную высотную «корку» грунта: compute splat медленных частиц в сетку 192×192, непрерывный heightfield-пайплайн и буферы высот/плотности. Держит `ParticleFrameUniform` (592 байта), `SoilSurfaceParams` (32), `DustParticleGpu` (64) и статические проверки ABI/indirect-размера. `SoilSurfaceParams.surface.w` — флаг разрешения корки: включается при `effect_time >= SOIL_SURFACE_SETTLE_SECONDS` (3 с), чтобы подброшенный до 1.20 м комок на вершине и в начале разлёта не облекался плавающей оболочкой или столбами. |
+| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли и предыдущих скоростей. Дополнительно строит визуальную высотную «корку» грунта: compute splat медленных частиц в сетку 192×192, непрерывный heightfield-пайплайн и буферы высот/плотности. Держит `ParticleFrameUniform` (592 байта), `SoilSurfaceParams` (32), `DustParticleGpu` (64) и статические проверки ABI/indirect-размера. `SoilSurfaceParams.surface.w` — флаг разрешения корки: `soil_surface_ready(effect_time)` включает её при `effect_time >= SOIL_SURFACE_SETTLE_SECONDS` (1.25 с), чтобы во время падения с 2.0 м и в первые моменты разлёта медленные зёрна над кучей не облеклись плавающей оболочкой или столбами. |
 | `src/particle_visuals.rs` | Чистые данные внешности: `MATERIAL_DEFINITIONS` (sand/soil/gravel/stone, включая силу микрорельефа и вкраплений), `ParticleAppearance`, детерминированные `appearance_for_particle` и `material_for_particle`, `DEFAULT_PARTICLE_LOD`, перевод палитры из sRGB в линейный `ParticleMaterialGpu`. Не импортирует физику, `wgpu` или renderer. |
 | `src/cube.rs` | Процедурный куб: `CubeVertex`, 24 вершины, 36 индексов, плоские нормали, тесты ориентации. |
 | `src/math.rs` | `Vec3`, `Quat`, column-major `Mat4`; `look_at_rh`, `perspective_rh`, `from_trs`, `normal_matrix`. Внешней math-библиотеки нет. |
@@ -99,7 +99,7 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `crates/simp-particles/src/particle.rs` | `Particle` 64 байта: position/radius/velocity/mass @0–28, orientation vec4 @32, angular_velocity @48, clump_seed @60; `Pod/Zeroable`. Кватернион интегрируется из мировой угловой скорости и нормализуется; инерция прокси `0.4·m·r²`, помощь для контактной скорости/энергии. |
 | `crates/simp-particles/src/material.rs` | `SoilMaterial` (алиас `ParticleMaterial`) с density, static/dynamic friction, restitution, cohesion (Па), stiffness, damping (доп. доля ζ), rolling_resistance, drag и параметрами связей `bond_modulus`, `bond_tensile_strength`, `bond_compressive_strength`, `bond_shear_strength`, `bond_damping`. Пресеты `SoilPreset::{DrySoil,DrySand,WetSand,Gravel}` и константы `DRY_SOIL/DRY_SAND/WET_SAND/GRAVEL`; `mass_for_radius`, `cohesion_force`, `damping_ratio`, `normal_damping`, `forms_bonds`. |
 | `crates/simp-particles/src/bond.rs` | `Bond` (48 байт: owner/other/flags/reserved, rest_local vec3, rest_length, rest_relative quat), `BondStiffness` (круглое сечение `r_b=0.55·min r`, `A`, `I`, `J`, `k_axial=E·A/L`, `k_bend=E·I/L`, `G=E/(2(1+ν))`, `k_twist=G·J/L`, демпферы из `bond_damping`), `create_bonds` по cutoff, `bond_links` (до `MAX_BONDS_PER_PARTICLE=16`), `bond_between` (общая геометрия для упаковки). Владелец — меньший индекс; `rest_local`/`rest_relative` выражены в локальной системе владельца. |
-| `crates/simp-particles/src/clod.rs` | `SoilClod` и `cohesive_clod(count, radius, material, floor_height)`: FCC 2.045·r → отбор по неровной границе (пропорции 1.8:0.6:1.3, выступы/впадина/волны, headroom 1.20) → джиттер 0.20·d → 5 циклов встряски 0.28·d + релаксация до 2.02·r → поворот, подъём, жёсткое поле скоростей `v_cm+ω×r` со стартом из зазора 0.60 до вершины 1.20 м (скорость удара ≈4.85 м/с) → связи по 12 FCC-соседям. Детерминирован; `spin_scale=min((1024/count)^(1/3),1)`. Тест `clod_starts_high_and_is_thrown_to_a_clearly_higher_apex` фиксирует высоты; не снижай их ниже 0.5/1.0 м без явного запроса. |
+| `crates/simp-particles/src/clod.rs` | `SoilClod` и `cohesive_clod(count, radius, material, floor_height)`: FCC 2.045·r → отбор по неровной границе (пропорции 1.8:0.6:1.3, выступы/впадина/волны, headroom 1.20) → джиттер 0.20·d → 5 циклов встряски 0.28·d + релаксация до 2.02·r → поворот, подъём, жёсткое поле скоростей `v_cm+ω×r` со стартом из зазора 2.0 м и вертикальной скоростью 0 (падение из состояния покоя, скорость удара ≈6.26 м/с) → связи по 12 FCC-соседям. Детерминирован; `spin_scale=min((1024/count)^(1/3),1)`. Тест `clod_starts_two_metres_above_the_floor_and_falls_from_rest` фиксирует старт 2.0 м и нулевую среднюю вертикальную скорость; не меняй высоту или подброс без явного запроса. |
 | `crates/simp-particles/src/clump.rs` | `ClumpSphere`, `ClumpShape`, `clump_shape(seed)`, `clump_seed_for_index`; детерминированная 2–4-сферная форма в единичном контактном прокси, общая с WGSL по хэшу (без per-frame буфера). |
 | `crates/simp-particles/src/grid.rs` | `SpatialGrid`: hashed linked cells, `rebuild` O(n), `for_each_neighbor` по 27 ячейкам. Хеш и размер клетки должны совпадать с WGSL. |
 | `crates/simp-particles/src/collision.rs` | `ParticleCollider::{Plane,Sphere,Aabb,Obb}`, `ObbCollider`, `ParticleContactBody`, `SurfaceContact` с точкой контакта, `ground`, `tray_colliders`; нормаль контакта наружу к частице. `ParticleContactBody::point_velocity` и `inverse_effective_mass` учитывают линейную и угловую скорость/инерцию. |
@@ -435,9 +435,11 @@ CPU-путь остаётся эталоном и не ограничен чис
     Два больших `#[ignore]`-теста по-прежнему требуют: через 6 с все частицы свободной кучи
     спят (CPU 3072, GPU 12 288), скорости ноль, куча не расплющена; CPU-тест проверяет max
     penetration < 0.02 и `y > 0.05`, GPU-тест — `y > 0.04`. Ориентиры связного комка в
-    README: GPU 5.58× realtime (1.075 с на 6 с, все спят к 6 с, живых связей 1158 из 10655,
-    пятно ≈12.0×11.3 м), CPU 2.86× realtime (2.096 с на 6 с, все спят к 6 с, живых связей
-    551 из 5121, 95 кластеров, крупнейший 49 частиц). GPU-замер
+    README: GPU 3.55× realtime (1.689 с на 6 с, все спят к 6 с, живых связей 531 из 10655,
+    пятно ≈17.9×14.6 м, верхняя граница частиц ≈0.36 м), CPU 3.23× realtime (1.857 с на 6 с,
+    все спят к 6 с, живых связей 283 из 5121, 97 кластеров, крупнейший 12 частиц).
+    Высокий старт 2.0 м даёт более сильный удар: у CPU-регрессии из 384 частиц ширина
+    кучи ≈11.43 м, поэтому её предел ширины/глубины поднят с 10 до 13 м. GPU-замер
     включает периодические readback-и; CPU 3072 не real-time. Если меняешь число тестов,
     обнови README/AGENTS.
 16. **Границы, ошибки и безопасность.** Не добавляй ECS, ассет-пайплайн, внешнюю физику,
@@ -472,9 +474,10 @@ CPU-путь остаётся эталоном и не ограничен чис
       smoothstep(0.6,1.8); `SOIL_SURFACE_TOP_FRACTION=0.15`, параметры в
       `SoilSurfaceParams`, высоты/occupancy очищаются каждый кадр, `clear` идёт до compute.
       `SoilSurfaceParams.surface.w` — 0/1-флаг: `splat_surface` сразу выходит, пока
-      `renderer.effect_time < SOIL_SURFACE_SETTLE_SECONDS` (3.0 с после reset). Это
-      защищает подброшенный связный комок от «оболочки» в верхней точке траектории
-      (он на миг медленный, но ещё в воздухе); тест
+      `soil_surface_ready(renderer.effect_time)` ложно, то есть до
+      `SOIL_SURFACE_SETTLE_SECONDS` (1.25 с после reset). Это защищает падающий с 2.0 м
+      комок и первые моменты его разлёта от «оболочки» по ещё медленным зёрнам в воздухе;
+      короткий порог фиксирует `soil_surface_waits_for_the_short_settle_delay`, а тест
       `visual_soil_surface_is_populated_by_slow_settled_grains` выставляет
       `last_particle_count`, `pending_reset=false` и `effect_time` вручную. Не убирай
       задержку, не добавив другой способ отличать осевшую кучу от летящего комка.
@@ -624,7 +627,7 @@ CPU-путь остаётся эталоном и не ограничен чис
 - [ ] Изменение соответствует запросу; лишних функций и зависимостей нет.
 - [ ] `cargo fmt --all -- --check` проходит.
 - [ ] `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` проходит.
-- [ ] `cargo test --workspace --all-features --locked` проходит (111 обычных тестов).
+- [ ] `cargo test --workspace --all-features --locked` проходит (112 обычных тестов).
 - [ ] `cargo test --release -p simp-particles --all-features --locked -- --ignored` проходит
       (2 больших теста частиц).
 - [ ] `cargo build --release --locked` проходит.
