@@ -32,6 +32,10 @@ pub struct ParticleMaterialDefinition {
     pub metallic: f32,
     pub roughness_variation: f32,
     pub dust_opacity: f32,
+    /// Peak displacement of the procedural relief normal, in metres.
+    pub relief_strength: f32,
+    /// Signed strength of sparse light/dark mineral flecks in the grain albedo.
+    pub speckle_strength: f32,
     pub size_min: f32,
     pub size_max: f32,
     pub min_flatness: f32,
@@ -42,49 +46,57 @@ pub struct ParticleMaterialDefinition {
 /// collision volume.
 pub const MATERIAL_DEFINITIONS: [ParticleMaterialDefinition; PARTICLE_MATERIAL_COUNT] = [
     ParticleMaterialDefinition {
-        primary_srgb: [0xC9, 0xA8, 0x78],
-        secondary_srgb: [0x9C, 0x7A, 0x52],
-        dust_srgb: [0xDE, 0xCA, 0xAB],
-        roughness: 0.84,
+        primary_srgb: [0xC6, 0xA9, 0x80],
+        secondary_srgb: [0x99, 0x7A, 0x55],
+        dust_srgb: [0xD9, 0xC7, 0xA9],
+        roughness: 0.86,
         metallic: 0.0,
-        roughness_variation: 0.14,
+        roughness_variation: 0.16,
         dust_opacity: 0.22,
+        relief_strength: 0.00055,
+        speckle_strength: 0.26,
         size_min: 0.44,
         size_max: 0.68,
         min_flatness: 0.78,
     },
     ParticleMaterialDefinition {
-        primary_srgb: [0x7C, 0x54, 0x37],
-        secondary_srgb: [0x4C, 0x35, 0x27],
-        dust_srgb: [0xBB, 0xA3, 0x86],
-        roughness: 0.93,
+        primary_srgb: [0x6D, 0x50, 0x39],
+        secondary_srgb: [0x40, 0x30, 0x25],
+        dust_srgb: [0xB2, 0x9C, 0x82],
+        roughness: 0.94,
         metallic: 0.0,
-        roughness_variation: 0.07,
+        roughness_variation: 0.08,
         dust_opacity: 0.27,
+        relief_strength: 0.0021,
+        speckle_strength: 0.30,
         size_min: 0.70,
         size_max: 0.94,
         min_flatness: 0.70,
     },
     ParticleMaterialDefinition {
-        primary_srgb: [0x92, 0x8F, 0x86],
-        secondary_srgb: [0x63, 0x62, 0x5F],
-        dust_srgb: [0xBD, 0xB5, 0xA6],
-        roughness: 0.68,
-        metallic: 0.03,
-        roughness_variation: 0.18,
+        primary_srgb: [0x8D, 0x87, 0x7C],
+        secondary_srgb: [0x5C, 0x57, 0x4F],
+        dust_srgb: [0xBC, 0xB3, 0xA2],
+        roughness: 0.74,
+        metallic: 0.0,
+        roughness_variation: 0.20,
         dust_opacity: 0.21,
+        relief_strength: 0.0012,
+        speckle_strength: 0.22,
         size_min: 0.78,
         size_max: 0.99,
         min_flatness: 0.54,
     },
     ParticleMaterialDefinition {
-        primary_srgb: [0x70, 0x78, 0x7E],
-        secondary_srgb: [0x42, 0x47, 0x4D],
-        dust_srgb: [0xAB, 0xAA, 0xA4],
-        roughness: 0.56,
-        metallic: 0.08,
-        roughness_variation: 0.15,
+        primary_srgb: [0x74, 0x6F, 0x67],
+        secondary_srgb: [0x43, 0x40, 0x3B],
+        dust_srgb: [0xAC, 0xA6, 0x9A],
+        roughness: 0.66,
+        metallic: 0.0,
+        roughness_variation: 0.17,
         dust_opacity: 0.18,
+        relief_strength: 0.0009,
+        speckle_strength: 0.18,
         size_min: 0.86,
         size_max: 1.0,
         min_flatness: 0.48,
@@ -101,9 +113,10 @@ pub struct ParticleMaterialGpu {
     pub color_a: [f32; 4],
     /// Linear RGB of the secondary grain color; `a` is unused.
     pub color_b: [f32; 4],
-    /// `x` roughness, `y` metallic, `z` roughness variation, `w` unused.
+    /// `x` roughness, `y` metallic, `z` roughness variation, `w` relief strength in metres.
     pub pbr: [f32; 4],
-    /// `x` minimum rendered size, `y` maximum rendered size, `z` minimum flatness, `w` unused.
+    /// `x` minimum rendered size, `y` maximum rendered size, `z` minimum flatness,
+    /// `w` signed mineral-fleck strength.
     pub grain: [f32; 4],
     /// Linear RGB dust tint and scalar opacity.
     pub dust: [f32; 4],
@@ -132,10 +145,11 @@ const _: () = {
     assert!(size_of::<ParticleMaterialGpu>() * PARTICLE_MATERIAL_COUNT == 320);
 };
 
-/// Material thresholds over the upper 24 bits of the index hash. WGSL uses the same constants.
+/// Material thresholds over the upper 24 bits of the index hash (24/44/23/9 %). WGSL uses
+/// the same constants. Soil dominates so a dirt pile reads as earth rather than a rock pile.
 const SAND_ROLL_END: u32 = 4_026_532;
-const SOIL_ROLL_END: u32 = 10_401_874;
-const GRAVEL_ROLL_END: u32 = 14_763_950;
+const SOIL_ROLL_END: u32 = 11_408_507;
+const GRAVEL_ROLL_END: u32 = 15_267_266;
 
 /// Small, fast, full-avalanche integer mixer. `material_for_particle` and `dust.wgsl`
 /// duplicate this function bit-for-bit so dust can pick the same material tint without an
@@ -150,7 +164,7 @@ pub const fn mix32(value: u32) -> u32 {
     mixed
 }
 
-/// Deterministic look distribution: roughly 24% sand, 38% soil, 26% gravel and 12% stone.
+/// Deterministic look distribution: roughly 24% sand, 44% soil, 23% gravel and 9% stone.
 pub fn material_for_particle(index: u32) -> u32 {
     let roll = mix32(index ^ 0xA5A5_5A5A) >> 8;
     if roll < SAND_ROLL_END {
@@ -253,13 +267,13 @@ pub fn particle_materials_gpu() -> [ParticleMaterialGpu; PARTICLE_MATERIAL_COUNT
                 definition.roughness,
                 definition.metallic,
                 definition.roughness_variation,
-                0.0,
+                definition.relief_strength,
             ],
             grain: [
                 definition.size_min,
                 definition.size_max,
                 definition.min_flatness,
-                0.0,
+                definition.speckle_strength,
             ],
             dust: [dust[0], dust[1], dust[2], definition.dust_opacity],
         }
@@ -291,6 +305,8 @@ mod tests {
             assert!(definition.roughness_variation >= 0.0);
             assert!((0.0..=0.15).contains(&definition.metallic));
             assert!((0.0..=1.0).contains(&definition.dust_opacity));
+            assert!(definition.relief_strength > 0.0 && definition.relief_strength <= 0.01);
+            assert!((0.0..=1.0).contains(&definition.speckle_strength));
             assert!(definition.size_min > 0.0);
             assert!(definition.size_min <= definition.size_max);
             assert!(definition.size_max <= 1.0);
@@ -306,8 +322,10 @@ mod tests {
             assert!(material.dust[..3].iter().all(|c| (0.0..=1.0).contains(c)));
             assert_eq!(material.pbr[0], definition.roughness);
             assert_eq!(material.pbr[1], definition.metallic);
+            assert_eq!(material.pbr[3], definition.relief_strength);
             assert!(material.grain[0] == definition.size_min);
             assert!(material.grain[1] == definition.size_max);
+            assert_eq!(material.grain[3], definition.speckle_strength);
         }
 
         for (first, first_definition) in MATERIAL_DEFINITIONS.iter().enumerate() {

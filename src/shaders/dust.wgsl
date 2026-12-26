@@ -81,10 +81,10 @@ fn material_for_index(index: u32) -> u32 {
     if (roll < 4026532u) {
         return 0u;
     }
-    if (roll < 10401874u) {
+    if (roll < 11408507u) {
         return 1u;
     }
-    if (roll < 14763950u) {
+    if (roll < 15267266u) {
         return 2u;
     }
     return 3u;
@@ -186,11 +186,11 @@ fn emit_dust(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let base_tint = mix(
         material.dust.rgb,
         material.color_a.rgb,
-        0.18 + 0.12 * event_random,
-    ) * (0.88 + 0.20 * random_b);
-    var opacity = material.dust.a * (0.65 + 0.55 * event_random);
+        0.10 + 0.10 * event_random,
+    ) * (0.94 + 0.14 * random_b);
+    var opacity = material.dust.a * (0.72 + 0.52 * event_random);
     if (is_impact) {
-        opacity *= 1.35;
+        opacity *= 1.42;
     } else {
         opacity *= 0.75;
     }

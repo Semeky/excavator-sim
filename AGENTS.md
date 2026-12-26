@@ -72,7 +72,7 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `src/scene.rs` | Демо-сцена: `World`, три куба, плоскость, цвета, `Scene::render_boxes()`. Здесь меняют стартовые позы и визуальную палитру. |
 | `src/renderer.rs` | `wgpu`: surface, adapter/device, depth-текстура и её копия для мягкой пыли, пайплайны кубов и HUD. API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов, `render_particles(source, boxes, …)` и `reset_particle_effects()`. Вся визуализация частиц делегирована `ParticleGpuRenderer`; здесь общие `InstanceRaw`/vertex-атрибуты и `box_instances`. |
 | `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли и предыдущих скоростей. Держит `ParticleFrameUniform` (592 байта), `DustParticleGpu` (64) и статические проверки ABI/indirect-размера. |
-| `src/particle_visuals.rs` | Чистые данные внешности: `MATERIAL_DEFINITIONS` (sand/soil/gravel/stone), `ParticleAppearance`, детерминированные `appearance_for_particle` и `material_for_particle`, `DEFAULT_PARTICLE_LOD`, перевод палитры из sRGB в линейный `ParticleMaterialGpu`. Не импортирует физику, `wgpu` или renderer. |
+| `src/particle_visuals.rs` | Чистые данные внешности: `MATERIAL_DEFINITIONS` (sand/soil/gravel/stone, включая силу микрорельефа и вкраплений), `ParticleAppearance`, детерминированные `appearance_for_particle` и `material_for_particle`, `DEFAULT_PARTICLE_LOD`, перевод палитры из sRGB в линейный `ParticleMaterialGpu`. Не импортирует физику, `wgpu` или renderer. |
 | `src/cube.rs` | Процедурный куб: `CubeVertex`, 24 вершины, 36 индексов, плоские нормали, тесты ориентации. |
 | `src/math.rs` | `Vec3`, `Quat`, column-major `Mat4`; `look_at_rh`, `perspective_rh`, `from_trs`, `normal_matrix`. Внешней math-библиотеки нет. |
 | `src/hud.rs` | `FpsCounter`, `format_fps`, `UiVertex`, `build_fps_vertices`, растровые глифы 5×7 и тесты HUD. |
@@ -83,11 +83,11 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `src/physics/solver.rs` | Последовательные импульсы, трение Кулона, `ContactImpulse` и warm start. |
 | `src/physics/timestep.rs` | `FixedTimestep`: аккумулятор, лимиты, тесты частоты. |
 | `src/shaders/cube.wgsl` | `Scene`, инстансированные `VertexInput`, `vs_main`, `fs_main`; `include_str!` в `renderer.rs`; WGSL не встраивать в Rust-строки. |
-| `src/shaders/particle.wgsl` | Инстансированные PBR-частицы: `vs_main`/`fs_main`/`vs_shadow`. `@group(0)` `ParticleFrame`, `@group(1)` read-only `array<Particle>` + `array<Appearance>`, `@group(2)` depth-текстура тени и comparison sampler. Геометрия приходит из mesh + `u32`-индекса частицы, форму/поворот/размер задаёт appearance, свет — GGX + shadow PCF. |
+| `src/shaders/particle.wgsl` | Инстансированные PBR-частицы: `vs_main`/`fs_main`/`vs_shadow`. `@group(0)` `ParticleFrame`, `@group(1)` read-only `array<Particle>` + `array<Appearance>`, `@group(2)` depth-текстура тени и comparison sampler. Геометрия приходит из mesh + `u32`-индекса частицы, форму/поворот/размер задаёт appearance; песок/земля дополнительно получают локальную радиальную деформацию вершин внутрь сферы. Фрагмент строит локальную 3D-фактуру (пятна, вкрапления, каверны, осевшую пыль) и bump-нормаль через `dpdx`/`dpdy`; свет — GGX + shadow PCF. |
 | `src/shaders/particle_cull.wgsl` | Compute-отсечение и LOD: читает префикс `ParticleFrame` (256 байт) и `Particle`/`Appearance`, пишет компактные индексы в `bucket_instances` и атомарно увеличивает `instance_count` в шести `DrawIndirect` (20 байт, как `wgpu::util::DrawIndexedIndirectArgs`). |
 | `src/shaders/particle_ground.wgsl` | Инстансированная земля сцены частиц: тот же формат вершин/инстансов, что у кубов, `ParticleFrame`, shadow map + comparison sampler; принимает тени частиц, низкочастотная вариация альбедо. `cube.wgsl` не трогает. |
 | `src/shaders/dust.wgsl` | Compute-эмиссия (`emit_dust`) и интеграция (`integrate_dust`) пыли. Читает `Particle`, предыдущие скорости и `DustState`; пишет read-write `DustParticle[2048]`. Хеш выбора материала обязан совпадать с `particle_visuals::material_for_particle`. |
-| `src/shaders/dust_render.wgsl` | Отдельный WGSL-модуль billboard-пыли: read-only `DustParticle`, камерные оси из `ParticleFrame`, alpha blending и мягкое пересечение по копии scene depth. Отделён от `dust.wgsl`, потому что vertex-stage не может биндить read-write storage. |
+| `src/shaders/dust_render.wgsl` | Отдельный WGSL-модуль billboard-пыли: read-only `DustParticle`, камерные оси из `ParticleFrame`, доменно-искажённый двухмасштабный шум силуэта и плотности, направленное тонирование, alpha blending и мягкое пересечение по копии scene depth. Отделён от `dust.wgsl`, потому что vertex-stage не может биндить read-write storage. |
 | `src/shaders/ui.wgsl` | Проход экранных вершин HUD в NDC; цвета уже линейные. |
 | `crates/simp-particles/src/particle.rs` | `Particle` 32 байта: position vec3 @0, radius @12, velocity vec3 @16, mass @28; `Pod/Zeroable`. |
 | `crates/simp-particles/src/material.rs` | `ParticleMaterial` сухого грунта: density 1600, stiffness 36 000, friction 0.25, restitution 0.12, drag 0.02. `mass_for_radius`, `damping_ratio`. |
@@ -158,6 +158,9 @@ CPU-путь остаётся эталоном и не ограничен чис
      `materials @272` (4 блока `ParticleMaterialGpu` по 80 байт). Это раскладка
      `ParticleFrame` в WGSL-шейдерах частиц, земли и пыли.
    - `ParticleMaterialGpu` — 80 байт (пять `vec4`: два цвета, PBR, зерно, пыль);
+     `pbr.w` — сила bump-рельефа в метрах, `grain.w` — сила знаковых минеральных
+     вкраплений; это визуальные данные, а не физический `ParticleMaterial`. Прежние
+     `pbr.w`/`grain.w` были зарезервированы, размер и смещения блока не менялись.
      `ParticleAppearance` — 16 байт (`seed`, `material`, `size_scale`, `flatness`, все
      четыре поля по 4 байта); `DrawIndexedIndirectArgs` — 20 байт; `DustParticleGpu` — 64.
    `CUBE_VERTEX_ATTRIBUTES` и `INSTANCE_ATTRIBUTES` — разные массивы; не передавай
@@ -388,12 +391,24 @@ CPU-путь остаётся эталоном и не ограничен чис
     эффекты в `crates/simp-particles` и не меняй буфер частиц из render-кода.
     - **Палитра и внешность.** `particle_visuals.rs` — единственное место для цветов,
       roughness/metallic, диапазонов размера и распределения материалов. Это визуальные
-      пресеты, а не `ParticleMaterial` DEM. `material_for_particle` (доли 24/38/26/12 %),
+      пресеты, а не `ParticleMaterial` DEM. `material_for_particle` (доли 24/44/23/9 %),
       `mix32` и пороги обязаны бит-в-бит совпадать с `dust.wgsl`; тест фиксирует опорные
       значения. `appearance_for_particle` детерминирован по индексу; `size_scale ≤ 1`,
       `flatness` и все оси эллипсоида ≤ 1, радиус `rock_geometry` ≤ 1 — визуал не должен
       раздувать сферу физического контакта. `appearance_buffer` индексируется исходным
-      номером частицы, а не номером слота в LOD-бакете.
+      номером частицы, а не номером слота в LOD-бакете. Процедурная радиальная деформация
+      песка/земли в `particle.wgsl` тоже обязана смещать вершины только внутрь (радиальный
+      множитель ≤ 1) и не зависеть от мировых координат или времени; нормаль деформированного
+      зерна считается по той же функции радиуса. Цвета, roughness/metallic, `relief_strength`
+      и `speckle_strength` задаются только в `particle_visuals.rs` и передаются через
+      `ParticleMaterialGpu`; не дублируй эти пресеты константами в шейдере.
+    - **Фактура зерна.** `particle.wgsl` строит высоту/альбедо/вкрапления из локальных
+      координат и `seed` (3D value noise трёх масштабов и хеш ячеек для вкраплений), поэтому
+      рисунок движется вместе с падающим зерном. Bump-нормаль получается из `dpdx`/`dpdy`
+      высоты и производных мирового положения; ограничивай градиент, чтобы не ломать
+      освещение на силуэтах. Верхние грани получают тонкий слой `dust`-цвета; это только
+      внешний вид, не физическая масса/влажность. `VertexOutput` использует `flat`-интерполяцию
+      `u32` seed и локальную позицию детали; меняешь интерфейс — правь обе стадии и shadow.
     - **Отсечение, LOD и indirect.** `particle_cull.wgsl` — единственное место, которое
       раскладывает частицы по бакетам `bucket = lod * 2 + family`, где family 0 — гладкая
       сфера (песок/земля), 1 — гранёный камень (гравий/камень). Пороговые радиусы:
@@ -427,6 +442,10 @@ CPU-путь остаётся эталоном и не ограничен чис
       `depth_copy`. `dust.wgsl` (read-write storage, compute) и `dust_render.wgsl`
       (read-only storage, vertex + fragment) обязаны оставаться раздельными: wgpu не даёт
       vertex-stage биндить read-write storage и проверяет layout по фактическим binding'ам.
+      В `dust_render.wgsl` альфа-маска — доменно-искажённый шум силуэта/плотности, а не
+      ровный радиальный градиент; тон эмиссии в `dust.wgsl` преимущественно берётся из
+      светлого `material.dust.rgb`. Число billboard'ов, бюджет и кольцо не меняй без
+      пересмотра тестов и документации.
     - **Лимиты и тесты.** В `cull_particles` и `emit_dust` ровно по 4 storage-buffer на
       compute-stage — это предел `downlevel_defaults`; не добавляй туда пятый без поднятия
       лимита везде. Группы bind'ов пересоздаются на кадр намеренно: так CPU и GPU источник
