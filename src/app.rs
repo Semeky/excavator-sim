@@ -40,6 +40,39 @@ enum DemoMode {
     ParticlesGpu,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    DisplayMode(ParticleDisplayMode),
+    DemoMode(DemoMode),
+    Restart,
+}
+
+/// Maps a keyboard event to its action.
+///
+/// Number keys `1`/`2`/`3` select the three soil display modes:
+/// `1` soil only, `2` spheres only, `3` soil and spheres. The demo backends moved to
+/// `F1`/`F2`/`F3` so they no longer shadow the display-mode shortcuts.
+fn shortcut_for_key(logical_key: &Key, physical_key: PhysicalKey) -> Option<Shortcut> {
+    if let Key::Character(character) = logical_key {
+        let display_mode = match character.as_str() {
+            "1" => Some(ParticleDisplayMode::Soil),
+            "2" => Some(ParticleDisplayMode::Spheres),
+            "3" => Some(ParticleDisplayMode::Both),
+            _ => None,
+        };
+        if let Some(display_mode) = display_mode {
+            return Some(Shortcut::DisplayMode(display_mode));
+        }
+    }
+    match physical_key {
+        PhysicalKey::Code(KeyCode::F1) => Some(Shortcut::DemoMode(DemoMode::Rigid)),
+        PhysicalKey::Code(KeyCode::F2) => Some(Shortcut::DemoMode(DemoMode::ParticlesCpu)),
+        PhysicalKey::Code(KeyCode::F3) => Some(Shortcut::DemoMode(DemoMode::ParticlesGpu)),
+        PhysicalKey::Code(KeyCode::KeyR) => Some(Shortcut::Restart),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct SimpApp {
     window: Option<Arc<Window>>,
@@ -47,6 +80,7 @@ pub struct SimpApp {
     scene: Scene,
     particles: Option<ParticleDemo>,
     mode: DemoMode,
+    last_particle_mode: DemoMode,
     last_frame: Option<Instant>,
     physics_clock: FixedTimestep,
     particle_clock: FixedTimestep,
@@ -115,6 +149,7 @@ impl SimpApp {
                 self.renderer = Some(renderer);
                 self.particles = Some(particles);
                 self.mode = DemoMode::ParticlesGpu;
+                self.last_particle_mode = self.mode;
                 eprintln!(
                     "SIMP Engine | mode: particles (GPU) | {} particles",
                     particle_count
@@ -259,6 +294,7 @@ impl SimpApp {
         self.editor.set_cpu_active(mode == DemoMode::ParticlesCpu);
         debug_assert_eq!(self.editor.cpu_active(), mode == DemoMode::ParticlesCpu);
         self.mode = mode;
+        self.last_particle_mode = mode;
         let backend = if mode == DemoMode::ParticlesCpu {
             "CPU"
         } else {
@@ -271,6 +307,18 @@ impl SimpApp {
             config.material.density
         );
         true
+    }
+
+    /// Switches the live soil display mode. When the rigid demo is active, also opens the
+    /// most recently used particle backend so the newly selected mode is immediately visible.
+    fn select_display_mode(&mut self, display_mode: ParticleDisplayMode) {
+        self.editor.set_display_mode(display_mode);
+        if self.renderer.is_some()
+            && !matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu)
+        {
+            let backend = self.last_particle_mode;
+            self.rebuild_particle_scene(backend);
+        }
     }
 }
 
@@ -307,24 +355,19 @@ impl ApplicationHandler for SimpApp {
                     event_loop.exit();
                     return;
                 }
-                let selected_mode = match &event.logical_key {
-                    Key::Character(character) if character.as_str() == "1" => Some(DemoMode::Rigid),
-                    Key::Character(character) if character.as_str() == "2" => {
-                        Some(DemoMode::ParticlesCpu)
+                match shortcut_for_key(&event.logical_key, event.physical_key) {
+                    Some(Shortcut::DisplayMode(display_mode)) => {
+                        self.select_display_mode(display_mode);
                     }
-                    Key::Character(character) if character.as_str() == "3" => {
-                        Some(DemoMode::ParticlesGpu)
+                    Some(Shortcut::DemoMode(mode)) => self.switch_mode(mode),
+                    Some(Shortcut::Restart)
+                        if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) =>
+                    {
+                        // R restarts the active particle backend with the staged settings.
+                        // The display mode stays live and is never reset by a restart.
+                        self.rebuild_particle_scene(self.mode);
                     }
-                    _ => None,
-                };
-                if let Some(mode) = selected_mode {
-                    self.switch_mode(mode);
-                } else if matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyR))
-                    && matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu)
-                {
-                    // R restarts the active particle backend with the staged settings.
-                    // The display mode stays live and is never reset by a restart.
-                    self.rebuild_particle_scene(self.mode);
+                    _ => {}
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -422,5 +465,83 @@ impl ApplicationHandler for SimpApp {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_shortcut(logical_key: Key, physical_key: KeyCode) -> Option<Shortcut> {
+        shortcut_for_key(&logical_key, PhysicalKey::Code(physical_key))
+    }
+
+    #[test]
+    fn number_keys_select_the_three_display_modes() {
+        let cases = [
+            (
+                "1",
+                KeyCode::Digit1,
+                ParticleDisplayMode::Soil,
+                (true, false),
+            ),
+            (
+                "2",
+                KeyCode::Digit2,
+                ParticleDisplayMode::Spheres,
+                (false, true),
+            ),
+            (
+                "3",
+                KeyCode::Digit3,
+                ParticleDisplayMode::Both,
+                (true, true),
+            ),
+        ];
+        for (character, code, mode, (soil, spheres)) in cases {
+            assert_eq!(
+                key_shortcut(Key::Character(character.into()), code),
+                Some(Shortcut::DisplayMode(mode))
+            );
+            assert_eq!(mode.shows_soil(), soil, "soil visibility for {character}");
+            assert_eq!(
+                mode.shows_spheres(),
+                spheres,
+                "sphere visibility for {character}"
+            );
+        }
+    }
+
+    #[test]
+    fn function_keys_select_demo_backends_and_r_restarts() {
+        let cases = [
+            (Key::Named(NamedKey::F1), KeyCode::F1, DemoMode::Rigid),
+            (
+                Key::Named(NamedKey::F2),
+                KeyCode::F2,
+                DemoMode::ParticlesCpu,
+            ),
+            (
+                Key::Named(NamedKey::F3),
+                KeyCode::F3,
+                DemoMode::ParticlesGpu,
+            ),
+        ];
+        for (logical_key, code, demo_mode) in cases {
+            assert_eq!(
+                key_shortcut(logical_key, code),
+                Some(Shortcut::DemoMode(demo_mode))
+            );
+        }
+        for logical_key in [Key::Character("r".into()), Key::Character("R".into())] {
+            assert_eq!(
+                key_shortcut(logical_key, KeyCode::KeyR),
+                Some(Shortcut::Restart)
+            );
+        }
+        assert_eq!(
+            key_shortcut(Key::Character("4".into()), KeyCode::Digit4),
+            None
+        );
     }
 }

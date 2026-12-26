@@ -1391,7 +1391,7 @@ impl ParticleGpuRenderer {
         clear_color: wgpu::Color,
         display_mode: ParticleDisplayMode,
     ) {
-        let hybrid_enabled = display_mode.shows_hybrid();
+        let hybrid_enabled = display_mode.shows_soil();
         let spheres_enabled = display_mode.shows_spheres();
         let (particle_buffer, particle_count) = match source {
             ParticleRenderSource::Cpu(particles) => {
@@ -1824,10 +1824,12 @@ impl ParticleGpuRenderer {
                 compute.set_bind_group(1, &cull_bind_group, &[]);
                 compute.dispatch_workgroups(particle_workgroups, 1, 1);
             }
-            compute.set_pipeline(&self.soil_surface_splat_pipeline);
-            compute.set_bind_group(0, &self.soil_surface_params_bind_group, &[]);
-            compute.set_bind_group(1, &soil_surface_compute_bind_group, &[]);
-            compute.dispatch_workgroups(particle_workgroups, 1, 1);
+            if hybrid_enabled {
+                compute.set_pipeline(&self.soil_surface_splat_pipeline);
+                compute.set_bind_group(0, &self.soil_surface_params_bind_group, &[]);
+                compute.set_bind_group(1, &soil_surface_compute_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+            }
         }
 
         // Directional shadow map: every visible particle LOD (smooth and faceted) casts.
@@ -1931,7 +1933,7 @@ impl ParticleGpuRenderer {
 
             // A coarse renderer-owned soil skin fills the crevices between settled grains.
             // It is purely visual and never feeds back into DEM contacts or sleep.
-            if particle_count > 0 {
+            if particle_count > 0 && hybrid_enabled {
                 world_pass.set_pipeline(&self.soil_surface_pipeline);
                 world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 world_pass.set_bind_group(1, &self.soil_surface_draw_bind_group, &[]);
@@ -1990,29 +1992,32 @@ impl ParticleGpuRenderer {
             }
         }
 
-        // Depth32Float copies require the complete subresource. The copied depth is sampled
-        // only by the dust fragment shader, while the original remains the depth attachment.
-        encoder.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: depth_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: depth_copy_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: width.max(1),
-                height: height.max(1),
-                depth_or_array_layers: 1,
-            },
-        );
+        // Dust is part of the soil presentation. Spheres-only must be a clean debug view of
+        // the physical meshes, without the ground skin or a ground-dust overlay.
+        if hybrid_enabled {
+            // Depth32Float copies require the complete subresource. The copied depth is
+            // sampled only by the dust fragment shader, while the original remains the depth
+            // attachment.
+            encoder.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: depth_copy_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+            );
 
-        {
             let mut dust_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Particle dust billboard pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2675,7 +2680,7 @@ mod tests {
             256,
             1.0,
             wgpu::Color::BLACK,
-            crate::particle_view::ParticleDisplayMode::Hybrid,
+            crate::particle_view::ParticleDisplayMode::Soil,
         );
         queue.submit(Some(encoder.finish()));
         device.poll(wgpu::PollType::Wait).expect("GPU wait failed");
@@ -2870,6 +2875,109 @@ mod tests {
     }
 
     #[test]
+    fn gpu_display_modes_render_only_their_selected_layers() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping display-mode layer test");
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let frame = offscreen_frame(&device, 256, 256);
+        let mut particles = Vec::new();
+        for iz in 0..4u32 {
+            for iy in 0..5u32 {
+                for ix in 0..6u32 {
+                    let index = particles.len() as u32;
+                    particles.push(test_particle_at(
+                        [
+                            -1.0 + ix as f32 * 0.125,
+                            0.4 + iy as f32 * 0.125,
+                            -0.2 + iz as f32 * 0.125,
+                        ],
+                        [0.0; 3],
+                        index,
+                    ));
+                }
+            }
+        }
+        for sparse in 0..16u32 {
+            let index = particles.len() as u32;
+            particles.push(test_particle_at(
+                [
+                    0.2 + (sparse % 4) as f32 * 0.42,
+                    0.4 + (sparse / 4) as f32 * 0.42,
+                    0.9,
+                ],
+                [0.0; 3],
+                index,
+            ));
+        }
+
+        // Skip the in-flight skin delay and the first-frame effect reset so every layer is
+        // eligible. The mode itself must be the only thing that selects the layers.
+        renderer.last_particle_count = Some(particles.len());
+        renderer.pending_reset = false;
+        renderer.effect_time = SOIL_SURFACE_SETTLE_SECONDS + 0.1;
+
+        let render_mode = |renderer: &mut ParticleGpuRenderer,
+                           mode: ParticleDisplayMode|
+         -> (u32, u32, u32, u32, u32) {
+            render_test_frame(&device, &queue, renderer, &particles, &frame, mode);
+            let heights = read_u32(&device, &queue, &renderer.soil_surface_heights_buffer);
+            let density = read_u32(&device, &queue, &renderer.soil_surface_density_buffer);
+            let populated_cells = heights.iter().filter(|height| **height != 0).count() as u32;
+            let occupied_cells = density.iter().filter(|value| **value != 0).count() as u32;
+            let sphere_instances = read_u32(&device, &queue, &renderer.bucket_indirect_buffer)
+                .chunks_exact(5)
+                .map(|args| args[1])
+                .sum();
+            (
+                populated_cells,
+                occupied_cells,
+                sphere_instances,
+                read_instance_count(&device, &queue, &renderer.clod_indirect_buffer),
+                read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer),
+            )
+        };
+
+        // Mode 1: only the soil layer. It has volumetric clods, sparse billboards and the
+        // settled heightfield skin, but no physical sphere instances.
+        let (height_cells, density_cells, spheres, clods, billboards) =
+            render_mode(&mut renderer, ParticleDisplayMode::Soil);
+        assert!(height_cells > 0, "Soil mode must draw its heightfield skin");
+        assert!(density_cells > 0, "Soil mode must populate skin occupancy");
+        assert_eq!(spheres, 0, "Soil mode must hide the physical spheres");
+        assert!(clods > 0, "Soil mode must draw clods");
+        assert!(billboards > 0, "Soil mode must draw sparse billboards");
+
+        // Mode 2: only the physical spheres. Rendering this frame clears the renderer-owned
+        // soil buffers and must not splat or classify them again, and the dust/skin draws are
+        // gated off in the render passes as well.
+        let (height_cells, density_cells, spheres, clods, billboards) =
+            render_mode(&mut renderer, ParticleDisplayMode::Spheres);
+        assert_eq!(
+            height_cells, 0,
+            "Spheres mode must not populate the soil skin"
+        );
+        assert_eq!(
+            density_cells, 0,
+            "Spheres mode must not populate soil occupancy"
+        );
+        assert!(spheres > 0, "Spheres mode must draw physical spheres");
+        assert_eq!(clods, 0, "Spheres mode must hide clods");
+        assert_eq!(billboards, 0, "Spheres mode must hide billboards");
+
+        // Mode 3: both layers together.
+        let (height_cells, density_cells, spheres, clods, billboards) =
+            render_mode(&mut renderer, ParticleDisplayMode::Both);
+        assert!(height_cells > 0, "Both mode must draw the soil skin");
+        assert!(density_cells > 0, "Both mode must populate skin occupancy");
+        assert!(spheres > 0, "Both mode must draw physical spheres");
+        assert!(clods > 0, "Both mode must draw clods");
+        assert!(billboards > 0, "Both mode must draw sparse billboards");
+    }
+
+    #[test]
     fn hybrid_gpu_classifies_dense_clods_and_sparse_billboards_from_live_positions() {
         let Some((device, queue)) = test_device() else {
             eprintln!("no compute adapter; skipping hybrid classification test");
@@ -2930,7 +3038,7 @@ mod tests {
             &mut renderer,
             &dense_particles,
             &frame,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         );
         assert!(!soil_surface_ready(renderer.effect_time));
 
@@ -3018,7 +3126,7 @@ mod tests {
             &mut renderer,
             &spread_particles,
             &frame,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         );
         let spread_nodes: Vec<HybridNodeGpu> =
             read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
@@ -3041,7 +3149,7 @@ mod tests {
             &mut renderer,
             &dense_particles,
             &frame,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         );
         assert!(!soil_surface_ready(renderer.effect_time));
         assert!(read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) >= 2);
@@ -3120,7 +3228,7 @@ mod tests {
             &mut renderer,
             &falling,
             &frame,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         );
         assert_eq!(
             read_u32(&device, &queue, &renderer.crumb_state_buffer),
@@ -3140,7 +3248,7 @@ mod tests {
             &mut renderer,
             &stopped,
             &frame,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         );
         let state = read_u32(&device, &queue, &renderer.crumb_state_buffer);
         // `state[0]` counts every candidate reservation; only the first `state[1]` slots
@@ -3209,7 +3317,7 @@ mod tests {
             &mut renderer,
             &stopped,
             &frame,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         );
         assert_eq!(
             read_u32(&device, &queue, &renderer.crumb_state_buffer),
@@ -3241,7 +3349,7 @@ mod tests {
             &mut renderer,
             &large,
             &frame,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         );
         assert_eq!(renderer.hybrid_capacity, 8_192);
         assert_eq!(renderer.hybrid_hash_table_size, 32_768);

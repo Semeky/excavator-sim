@@ -24,17 +24,21 @@
   боксы, фиксированные шаги и FPS-оверлей. Сценария с
   кинематическими стенками в окне нет: связь, кинематические OBB и подвижные/динамические
   контактные тела проверяются тестами и доступны через CPU и GPU API. Экспериментальная
-  сцена с ковшом удалена, клавиша **4** не назначена. ECS, ассет-пайплайна,
+  сцена с ковшом удалена, клавиша **4** не назначена. Режим отображения выбирается
+  клавишами **1** (только грунт), **2** (только физические сферы), **3** (грунт и сферы
+  вместе); сцены переключаются **F1** (кубы), **F2** (CPU-частицы), **F3** (GPU-частицы).
+  ECS, ассет-пайплайна,
   внешней физической библиотеки, UI-фреймворка, звука и сети здесь намеренно нет.
-- 144 обычных теста (88 в `simp-engine`, 56 в `simp-particles`) и 2 больших
+- 149 обычных тестов (93 в `simp-engine`, 56 в `simp-particles`) и 2 больших
   `#[ignore]`-теста (старые свободные кучи CPU 3072 и
   GPU 12 288 частиц без связей). Связный грунт проверяют обычные тесты: единичные пары,
   свободный полёт, удар/сон CPU-комка из 384 частиц и GPU-комка из 512 частиц.
   GPU-тесты создают headless-адаптер, если он есть, и пропускаются без него;
   `cargo test -p simp-particles` без `--features gpu` компилирует только CPU-ядро.
 - Визуально проверено на Windows 11 с release-сборкой: падение связного комка с 2.0 м в
-  Hybrid (комки, билборды, пыль и крошка видны в полёте и при ударе), появление корки через
-  1.25 с и осевшая куча, отладочный режим Spheres, Both, CPU/GPU-переключение, клики
+  режиме 1 Soil (комки, билборды, пыль и крошка видны в полёте и при ударе), появление корки через
+  1.25 с и осевшая куча, режимы 2 Spheres (только сферы) и 3 Both (грунт и сферы),
+  переключение режимов клавишами 1/2/3 и F1/F2/F3, клики
   редактора (пресет, плотность, число частиц, высота, Restart, режимы отображения) и Esc.
   Linux и macOS не проверялись; не заявляй об их проверке без фактического запуска.
 - CI не настроен: все проверки запускай локально.
@@ -47,7 +51,7 @@
 cargo run --release --locked                                            # приложение, по умолчанию GPU-комок
 cargo fmt --all -- --check                                              # форматирование
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked                          # 144 обычных теста
+cargo test --workspace --all-features --locked                          # 149 обычных тестов
 cargo test --release -p simp-particles --all-features --locked -- --ignored
 cargo build --release --locked                                          # release-сборка
 cargo run --release -p simp-particles --example clod_bench -- 1024 6 dry_soil
@@ -75,15 +79,15 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | Файл | Что здесь менять |
 | --- | --- |
 | `src/main.rs` | Точка входа: `EventLoop`, `ControlFlow::Poll`, `run_app`, проброс `AppError` в `main`; подключает интеграционный модуль `coupling`. |
-| `src/app.rs` | `SimpApp` и `ApplicationHandler`: окно, клавиши **1/2/3** (кубы / CPU-частицы / GPU-частицы; **4** не назначена), **R** — перезапуск частиц, Esc, mouse events для панели редактора, resize/DPI, окклюзия, два `FixedTimestep`, FPS, `SurfaceError`. Режим по умолчанию — GPU-частицы. `rebuild_particle_scene` создаёт мир из staged `EditorState::config()`, сбрасывает particle clock и `reset_particle_effects()`. |
+| `src/app.rs` | `SimpApp` и `ApplicationHandler`: окно, клавиши **1/2/3** — только грунт / только сферы / грунт и сферы (живой `display_mode`), **F1/F2/F3** — кубы / CPU-частицы / GPU-частицы (**4** не назначена), **R** — перезапуск частиц, Esc, mouse events для панели редактора, resize/DPI, окклюзия, два `FixedTimestep`, FPS, `SurfaceError`. Режим по умолчанию — GPU-частицы. `shortcut_for_key` централизует раскладку и покрыт unit-тестами. `rebuild_particle_scene` создаёт мир из staged `EditorState::config()`, сбрасывает particle clock и `reset_particle_effects()`; из кубов клавиши 1/2/3 открывают последний использованный backend частиц. |
 | `src/editor.rs` | Встроенный редактор: `EditorState`, `SimulationConfig`, `MaterialField` (14 свойств), `SoilPreset`-кнопки, безопасные диапазоны/`sanitize_material`/`material_is_valid`, staged desired/applied, живой `display_mode`, mouse hit-testing/scroll, построение `UiVertex`-оверлея, unit-тесты. Не создаёт GPU-ресурсы и не шагает физику. |
-| `src/particle_view.rs` | Общий data-only контракт `ParticleDisplayMode::{Hybrid (default), Spheres, Both}` с `label()`, `shows_hybrid()`, `shows_spheres()`; не импортирует физику/wgpu. |
+| `src/particle_view.rs` | Общий data-only контракт `ParticleDisplayMode::{Soil (default), Spheres, Both}` с `shortcut_key()` (1/2/3), `label()`, `shows_soil()`, `shows_spheres()`; режимы взаимоисключающие: только грунт, только сферы, оба слоя. Не импортирует физику/wgpu. |
 | `src/particles.rs` | `ParticleDemo`: выбор CPU/GPU backend, сборка `cohesive_clod_with_drop_height` из `SimulationConfig` (по умолчанию GPU 2048 частиц, DrySoil, высота 2.0 м), `new_with_bonds`, статичная земля-`RenderBox`, `ParticleRenderSource` для рендера. GPU-мир лежит в `Box`, чтобы не раздувать enum. `GPU_PARTICLE_COUNT=2048` — стартовое число; редактор может задать 256–8192. |
 | `src/coupling.rs` | Внутрикрейтовые `CoupledWorld` (CPU DEM) и `CoupledGpuWorld` (GPU DEM): строят `ParticleContactBody` из rigid-тел, шагают DEM, применяют `ParticleBodyImpulse` к динамическим телам и затем шагают `physics::World`; интерактивные окна их не вызывают. |
 | `src/sphere.rs` | `sphere_geometry_with`: UV-сфера с настраиваемой тессиляцией для трёх LOD; `rock_geometry`: гранёная икосфера с плоскими нормалями и общей радиальной функцией для трёх LOD. Старые `sphere_geometry` и константы 20×10 оставлены под `cfg(test)`. |
 | `src/scene.rs` | Демо-сцена: `World`, три куба, плоскость, цвета, `Scene::render_boxes()`. Здесь меняют стартовые позы и визуальную палитру. |
 | `src/renderer.rs` | `wgpu`: surface, adapter/device, depth-текстура и её копия для мягкой пыли, пайплайны кубов и HUD. API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов, `render_particles(source, boxes, fps, scale, overlay_vertices, display_mode)` и `reset_particle_effects()`. FPS-вершины и overlay редактора пишутся в один UI-vertex buffer и рисуются в HUD-проходе после мира. Вся визуализация частиц делегирована `ParticleGpuRenderer`; здесь общие `InstanceRaw`/vertex-атрибуты и `box_instances`. |
-| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли/предыдущих скоростей. Добавлены GPU-гибрид: spatial hash/классификация/fit и compact комков/билбордов, пайплайны комков/билбордов/крошки и их shadow-варианты; renderer-owned `HybridParamsGpu` (80 Б), `HybridNodeGpu` (24), `ClodInstanceGpu`/`CrumbGpu` (по 80), indirect-счётчики, пул `CRUMB_CAPACITY=1024`; `render_world(..., clear_color, display_mode)` выбирает `shows_hybrid()`/`shows_spheres()`. Дополнительно строит визуальную высотную «корку»: compute splat медленных частиц в 192×192, heightfield-пайплайн и буферы высот/плотности. Держит `ParticleFrameUniform` (592 Б), `SoilSurfaceParams` (32), `DustParticleGpu` (64) и static assert'ы ABI/indirect. `SoilSurfaceParams.surface.w` — флаг разрешения корки (`soil_surface_ready(effect_time)`, 1.25 с). GPU-тесты проверяют классификацию/крошку/режимы и рост capacity; полный hybrid не зависит от флага корки. |
+| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли/предыдущих скоростей. Добавлены GPU-гибрид: spatial hash/классификация/fit и compact комков/билбордов, пайплайны комков/билбордов/крошки и их shadow-варианты; renderer-owned `HybridParamsGpu` (80 Б), `HybridNodeGpu` (24), `ClodInstanceGpu`/`CrumbGpu` (по 80), indirect-счётчики, пул `CRUMB_CAPACITY=1024`; `render_world(..., clear_color, display_mode)` выбирает `shows_soil()`/`shows_spheres()`. Дополнительно строит визуальную высотную «корку»: compute splat медленных частиц в 192×192, heightfield-пайплайн и буферы высот/плотности. Держит `ParticleFrameUniform` (592 Б), `SoilSurfaceParams` (32), `DustParticleGpu` (64) и static assert'ы ABI/indirect. `SoilSurfaceParams.surface.w` — флаг разрешения корки (`soil_surface_ready(effect_time)`, 1.25 с). GPU-тесты проверяют классификацию/крошку/режимы и рост capacity; полный гибрид не зависит от флага корки. |
 | `src/particle_visuals.rs` | Чистые данные внешности: `MATERIAL_DEFINITIONS` (sand/soil/gravel/stone, включая силу микрорельефа и вкраплений), `ParticleAppearance`, детерминированные `appearance_for_particle` и `material_for_particle`, `DEFAULT_PARTICLE_LOD`, `DUST_CAPACITY=2048`, `MAX_DUST_EMISSIONS_PER_FRAME=48`, `CRUMB_CAPACITY=1024`, `MAX_CRUMB_EMISSIONS_PER_FRAME=28`, перевод палитры из sRGB в линейный `ParticleMaterialGpu`. Не импортирует физику, `wgpu` или renderer. |
 | `src/cube.rs` | Процедурный куб: `CubeVertex`, 24 вершины, 36 индексов, плоские нормали, тесты ориентации. |
 | `src/math.rs` | `Vec3`, `Quat`, column-major `Mat4`; `look_at_rh`, `perspective_rh`, `from_trs`, `normal_matrix`. Внешней math-библиотеки нет. |
@@ -123,9 +127,11 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `crates/simp-particles/examples/gpu_clod_bench.rs` | Headless GPU-бенчмарк связного комка (feature `gpu`): те же аргументы, по умолчанию 2048/6 с/dry_soil; печатает x/y/z-границы, живые/оборванные связи, сон; периодически читает частицы и флаги. |
 | `crates/simp-particles/examples/gpu_bench.rs` | Прежний headless GPU-бенчмарк свободного `pour_pile` (12 288 частиц, 12 с); требует feature `gpu`. |
 | `README.md` | Пользовательская документация: запуск, физика, рендер, параметры, ручные проверки. Обновляй при изменении поведения. |
-| `docs/preview.png` | Реальный кадр 1280×720 release-сборки: осевшая Hybrid-куча (3D-комки/билборды + корка) и панель редактора. |
-| `docs/falling.png` | Реальный кадр 1280×720: Hybrid-комок в полёте, пылевой след, редактор. |
+| `docs/preview.png` | Реальный кадр 1280×720 release-сборки: осевшая куча в режиме 1 Soil (3D-комки/билборды + корка) и панель редактора. |
+| `docs/falling.png` | Реальный кадр 1280×720: Soil-комок в полёте, пылевой след, редактор. |
 | `docs/dust.png` | Реальный кадр 1280×720: удар, пыль, разлёт и фрагменты, редактор. |
+| `docs/spheres.png` | Реальный кадр 1280×720: режим 2 Spheres — только исходные физические сферы на плоской земле, без корки/пыли/комков. |
+| `docs/both.png` | Реальный кадр 1280×720: режим 3 Both — грунтовые комки/билборды/корка и физические сферы вместе. |
 
 Направление зависимостей: `main -> app`; `app -> {particles, editor, particle_view, scene, renderer, hud, physics(timestep)}`;
 `particles -> {simp-particles, scene::RenderBox, renderer-wgpu-types}`;
@@ -211,25 +217,28 @@ CPU-путь остаётся эталоном и не ограничен чис
    1. очистить счётчики эмиссии пыли и крошки (первые 4 байта state, курсоры колец
       сохраняются), буферы высот/occupancy корки и головы hybrid-hash; при reset также
       очистить `previous_velocities`, пулы пыли/крошки. Затем один compute-проход:
-      `integrate_dust` → (если Hybrid включён) `integrate_crumbs` → `build_hash` →
+      `integrate_dust` → (если Soil включён) `integrate_crumbs` → `build_hash` →
       `classify_particles` → `fit_clods` → `compact_clods` → `cull_billboards` →
-      `emit_crumbs` → `emit_dust` → (если включены сферы) `cull_particles` → `splat_surface`.
+      `emit_crumbs` → `emit_dust` → (если включены сферы) `cull_particles` → (только
+      `Soil`/`Both`) `splat_surface`.
       `emit_crumbs` обязан идти до `emit_dust`, пока `previous_velocities` ещё хранит
-      прошлый кадр; `cull_particles` не нужен в чистом Hybrid, а hybrid-классификация не
+      прошлый кадр; `cull_particles` не нужен в чистом Soil, а soil-классификация не
       зависит от флага корки;
    2. shadow pass: очистить `Depth32Float` 2048×2048 в `1.0`, отрисовать гибридные комки и
-      билборды (`Hybrid`/`Both`) и/или шесть indirect-бакетов физических сфер (`Spheres`/
+      билборды (`Soil`/`Both`) и/или шесть indirect-бакетов физических сфер (`Spheres`/
       `Both`), сохранить карту; крошки тени не отбрасывают;
-   3. opaque world pass: очистить цвет и глубину, нарисовать землю, визуальную heightfield-
-      корку `soil_surface`, затем в `Hybrid`/`Both` — комки, билборды и пул крошки, затем в
-      `Spheres`/`Both` — шесть LOD-бакетов физических сфер; глубину сохранить
+   3. opaque world pass: очистить цвет и глубину, нарисовать землю, затем только в
+      `Soil`/`Both` — визуальную heightfield-корку `soil_surface`, комки, билборды и пул
+      крошки; в `Spheres`/`Both` — шесть LOD-бакетов физических сфер. Режим `Spheres` не
+      рисует ни корку, ни комки/билборды/крошку/пыль. Глубину сохранить
       (`StoreOp::Store`) для копирования и пыли; корка не входит в shadow map и не влияет
       на DEM;
-   4. `copy_texture_to_texture` всей depth-текстуры в `depth_copy` (тот же формат; для depth
-      копируется весь субресурс, `aspect = All`);
-   5. dust pass: `Load` цвета и глубины, depth write выключен, сравнение `LessEqual`, blend
-      alpha; мягкое пересечение читает `depth_copy`, а не прикреплённую depth-текстуру;
-      после прохода глубина отбрасывается;
+   4. только в `Soil`/`Both`: `copy_texture_to_texture` всей depth-текстуры в `depth_copy`
+      (тот же формат; для depth копируется весь субресурс, `aspect = All`);
+   5. только в `Soil`/`Both`: dust pass: `Load` цвета и глубины, depth write выключен,
+      сравнение `LessEqual`, blend alpha; мягкое пересечение читает `depth_copy`, а не
+      прикреплённую depth-текстуру; после прохода глубина отбрасывается. В `Spheres` dust
+      pass и копия глубины пропускаются;
    6. HUD-проход `Load` цвета без depth-теста и без blending: FPS-вершины и overlay
       редактора в одном `ui_vertex_buffer` (вершины редактора строятся в NDC из
       физических пикселей и `scale_factor`, цвета уже линейные).
@@ -253,7 +262,8 @@ CPU-путь остаётся эталоном и не ограничен чис
    `DEFAULT_FIXED_DT = 1/120` с, максимум 12 шагов и `dt` кадра ≤ 0.1 с; частицы —
    `simp_particles::DEFAULT_STEP_SECONDS = 1/480` с, максимум 16 шагов и `dt` кадра ≤ 0.05 с.
    В активном режиме `advance` вызывает шаг только целыми фиксированными интервалами;
-   переключение **2/3** пересоздаёт `ParticleDemo` и сбрасывает его аккумулятор. При
+   переключение **F2/F3** пересоздаёт `ParticleDemo` и сбрасывает его аккумулятор. Клавиши
+   **1/2/3** только меняют режим отображения и мир не пересоздают. При
    переключении на кубы старый счётчик кубов продолжает с прежнего остатка. Аккумулятор в
    `f64`, лишние целые шаги при упоре в лимит отбрасываются, дробный остаток переносится.
    Не заменяй это на шаг с `frame_dt`: результат станет зависеть от FPS. Для частиц
@@ -555,8 +565,10 @@ CPU-путь остаётся эталоном и не ограничен чис
       светлого `material.dust.rgb`. Число billboard'ов, бюджет и кольцо не меняй без
       пересмотра тестов и документации.
     - **Гибрид и `ParticleDisplayMode`.** `particle_view.rs` — единственный общий контракт
-      режима: `Hybrid` (по умолчанию, только гибрид), `Spheres` (только исходные PBR-меши),
-      `Both` (оба). `ParticleGpuRenderer::render_world(..., display_mode)` и
+      режима: `Soil` (по умолчанию, клавиша 1, только грунт: комки/билборды, корка, пыль
+      и крошка), `Spheres` (клавиша 2, только исходные PBR-меши на земле; без корки,
+      комков/билбордов, крошки и пыли), `Both` (клавиша 3, грунт и сферы вместе).
+      `ParticleGpuRenderer::render_world(..., display_mode)` и
       `Renderer::render_particles(..., overlay_vertices, display_mode)` — точки передачи
       режима; `app.rs`/редактор не должны знать о пайплайнах. Гибрид полностью
       renderer-owned: `hybrid_compute.wgsl` читает только актуальный буфер частиц, строит
@@ -592,6 +604,7 @@ CPU-путь остаётся эталоном и не ограничен чис
       `crumb_dynamics`), `HybridNodeGpu` — 24, `ClodInstanceGpu`/`CrumbGpu` — 80;
       `HybridParamsGpu`/`CrumbGpu` проверяются static assert'ами. Тесты визуального слоя
       находятся в `particle_visuals::tests`, `particle_renderer::tests` (включая
+      `gpu_display_modes_render_only_their_selected_layers`,
       `hybrid_gpu_classifies_dense_clods_and_sparse_billboards_from_live_positions`,
       `hybrid_gpu_impact_crumbs_emit_from_velocity_change_and_clear_on_reset`),
       `editor::tests`, `sphere::tests`, `math::tests`; они не заменяют запуск окна, потому
@@ -660,17 +673,20 @@ CPU-путь остаётся эталоном и не ограничен чис
     GPU-ресурсы, не меняет `ParticleWorld`/`GpuParticleWorld` и не шагает DEM. `EditorState`
     хранит `desired` и `applied` (`SimulationConfig { particle_count, material, drop_height }`)
     и отдельный живой `display_mode`. Кнопки `+/-` меняют `desired`; материал/число/высота
-    применяются только в `SimpApp::rebuild_particle_scene` (RESTART, R, 2, 3), которая
+    применяются только в `SimpApp::rebuild_particle_scene` (RESTART, R, F2, F3), которая
     создаёт новый мир через `ParticleDemo::{cpu,gpu}(config)`, сбрасывает `particle_clock` и
-    вызывает `renderer.reset_particle_effects()`. Режим Hybrid/Spheres/Both применяется
-    сразу и не должен сбрасывать мир. Старт по умолчанию: GPU, 2048, DRY_SOIL, 2.0 м, Hybrid.
+    вызывает `renderer.reset_particle_effects()`. Режимы 1 Soil / 2 Spheres / 3 Both
+    (кнопки с номерами и клавиши 1/2/3) применяются сразу и не должны сбрасывать мир.
+    Старт по умолчанию: GPU, 2048, DRY_SOIL, 2.0 м, 1 Soil. Из кубов (F1) клавиши 1/2/3
+    открывают последний использованный backend частиц; F2/F3 пересоздают мир.
     Диапазоны и санитайзер (`sanitize_material`, `material_is_valid`) обязаны не допускать
     панику `SoilMaterial::validate()` из любого достижимого клика: density 400–4000,
     stiffness 1–200 кН/м, 0≤dynamic≤static, restitution/damping/rolling/bond damping в
     [0,1], положительные compressive/shear при положительных modulus+tensile, count
     256–8192, drop_height 0.5–8.0. Не заменяй `ui`-вершины на внешнюю библиотеку и не
-    удаляй FPS-вывод: overlay дописывается к FPS-вершинам в тот же buffer. Клавиши 1/2/3 и
-    Esc, окно/DPI/окклюзия и обработка `SurfaceError` должны остаться прежними; в rigid
+    удаляй FPS-вывод: overlay дописывается к FPS-вершинам в тот же buffer. Клавиши 1/2/3
+    (режимы), F1/F2/F3 (сцены), R и Esc, окно/DPI/окклюзия и обработка `SurfaceError`
+    должны остаться прежними; в rigid
     панель скрыта, а mouse-события не должны менять настройки частиц.
 
 ## Рабочий процесс
@@ -687,10 +703,11 @@ CPU-путь остаётся эталоном и не ограничен чис
    валидации wgpu и вёрстки HUD. Для статической кучи полезно снять облако и осевшую кучу.
    Для renderer-изменений дополнительно сними кадр во время удара (пыль и тени) и проверь
    отсутствие `wgpu` validation error в stderr; FPS оценивай по одиночному снимку, а не по
-   серии `PrintWindow` подряд. Проверь клавиши 1/2/3, широкий и портретный resize и выход
-   по Esc. Для гибрида проверь кадры Hybrid в полёте, при ударе и после оседания, а также
-   режимы Spheres/Both; для редактора — клики `+/-`, смену пресета/числа/высоты, staged-
-   статус, Restart/R и 2/3 с сохранением конфигурации. Для изменений DEM-алгоритма также запусти `clod_bench` (1024 6 dry_soil),
+   серии `PrintWindow` подряд. Проверь клавиши 1/2/3 (три режима отображения), F1/F2/F3
+   (сцены), широкий и портретный resize и выход по Esc. Для гибрида проверь кадры Soil в
+   полёте, при ударе и после оседания, режим Spheres (только сферы, без грунта) и Both
+   (оба слоя); для редактора — клики `+/-`, смену пресета/числа/высоты, staged-
+   статус, Restart/R, F2/F3 и кнопки режимов с сохранением конфигурации. Для изменений DEM-алгоритма также запусти `clod_bench` (1024 6 dry_soil),
    `gpu_clod_bench` (2048 6 dry_soil), `pile_bench`, `gpu_bench` и release-тесты с
    `-- --ignored`; для правок связей/генерации комка — обычные CPU/GPU-тесты связного
    полёта и удара. Сравнивай `dry_soil`, `wet_sand`, `dry_sand` и `gravel`: сильнее
@@ -708,17 +725,18 @@ CPU-путь остаётся эталоном и не ограничен чис
 - [ ] Изменение соответствует запросу; лишних функций и зависимостей нет.
 - [ ] `cargo fmt --all -- --check` проходит.
 - [ ] `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` проходит.
-- [ ] `cargo test --workspace --all-features --locked` проходит (144 обычных теста).
+- [ ] `cargo test --workspace --all-features --locked` проходит (149 обычных тестов).
 - [ ] `cargo test --release -p simp-particles --all-features --locked -- --ignored` проходит
       (2 больших теста частиц).
 - [ ] `cargo build --release --locked` проходит.
 - [ ] Если затронуты рендер, шейдеры, физика, сцена, HUD, окно или жизненный цикл:
       приложение запущено; проверены заголовок `SIMP Engine v<version>`, фон `#202020`,
-      Hybrid-комок по умолчанию (3D-комки и билборды в полёте, удар/разлёт, осевшая куча),
-      FPS в левом верхнем углу, переключение режимов 1/2/3, клики редактора и Restart/R,
-      режимы Hybrid/Spheres/Both, resize в широкий и портретный режимы и выход по Esc; для
-      частиц также видны материалы, тени, пыль и крошка во время удара, а stderr не содержит
-      ошибок валидации. Для Hybrid отдельно проверь, что в полёте нет ожидания корки, а
-      Spheres остаётся отладочным исходным видом.
+      Soil-комок по умолчанию (3D-комки и билборды в полёте, удар/разлёт, осевшая куча),
+      FPS в левом верхнем углу, клавиши 1/2/3: только грунт / только сферы / грунт и сферы,
+      клики редактора и Restart/R, F1/F2/F3 для смены сцены, resize в широкий и портретный
+      режимы и выход по Esc; для частиц также видны материалы, тени, пыль и крошка во время
+      удара, а stderr не содержит ошибок валидации. Для Soil отдельно проверь, что в полёте
+      нет ожидания корки, а Spheres остаётся отладочным исходным видом и не содержит
+      грунтовых комков/билбордов/корки/пыли.
 - [ ] README/AGENTS и `docs/preview.png`/`docs/falling.png`/`docs/dust.png` актуальны, если изменилось
       видимое поведение или структура проекта.

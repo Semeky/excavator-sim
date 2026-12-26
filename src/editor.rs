@@ -425,7 +425,7 @@ impl Default for EditorState {
             desired: SimulationConfig::DEFAULT,
             applied: SimulationConfig::DEFAULT,
             preset: SoilPreset::DrySoil,
-            display_mode: ParticleDisplayMode::Hybrid,
+            display_mode: ParticleDisplayMode::Soil,
             pointer: None,
             scroll: 0.0,
             cpu_active: false,
@@ -872,7 +872,11 @@ impl EditorState {
             let mut buttons = Vec::with_capacity(3);
             let mut x = CONTENT_RIGHT;
             for mode in ParticleDisplayMode::ALL.into_iter().rev() {
-                let label = mode.label().to_ascii_uppercase();
+                let label = format!(
+                    "{} {}",
+                    mode.shortcut_key(),
+                    mode.label().to_ascii_uppercase()
+                );
                 let button_width = text_width(&label, GLYPH_PIXEL) + 14.0;
                 x -= button_width;
                 buttons.push(Button {
@@ -1062,6 +1066,15 @@ impl EditorState {
             &mut y,
             16.0,
             RowKind::Text {
+                text: "1 SOIL  2 SPHERES  3 SOIL+SPHERES".to_owned(),
+                role: TextRole::Hint,
+            },
+        );
+        push_row(
+            &mut rows,
+            &mut y,
+            16.0,
+            RowKind::Text {
                 text: "R RESTART | SHIFT+CLICK = COARSE".to_owned(),
                 role: TextRole::Hint,
             },
@@ -1071,7 +1084,7 @@ impl EditorState {
             &mut y,
             16.0,
             RowKind::Text {
-                text: "1 CUBES  2 CPU  3 GPU  |  ESC QUIT".to_owned(),
+                text: "F1 CUBES  F2 CPU  F3 GPU | ESC QUIT".to_owned(),
                 role: TextRole::Hint,
             },
         );
@@ -1653,7 +1666,7 @@ mod tests {
     #[test]
     fn default_editor_matches_the_documented_start_state() {
         let state = EditorState::default();
-        assert_eq!(state.display_mode(), ParticleDisplayMode::Hybrid);
+        assert_eq!(state.display_mode(), ParticleDisplayMode::Soil);
         assert_eq!(state.preset(), SoilPreset::DrySoil);
         let config = state.config();
         assert_eq!(config, SimulationConfig::DEFAULT);
@@ -2131,7 +2144,7 @@ mod tests {
     #[test]
     fn display_mode_controls_switch_each_mode_live_without_dirtying_settings() {
         let mut state = EditorState::default();
-        assert_eq!(state.display_mode(), ParticleDisplayMode::Hybrid);
+        assert_eq!(state.display_mode(), ParticleDisplayMode::Soil);
         let applied = state.applied_config();
         for mode in ParticleDisplayMode::ALL {
             state.set_display_mode(mode);
@@ -2140,11 +2153,11 @@ mod tests {
             assert_eq!(state.applied_config(), applied);
             assert_eq!(state.config(), applied);
         }
-        state.set_display_mode(ParticleDisplayMode::Hybrid);
+        state.set_display_mode(ParticleDisplayMode::Soil);
         for mode in [
             ParticleDisplayMode::Spheres,
             ParticleDisplayMode::Both,
-            ParticleDisplayMode::Hybrid,
+            ParticleDisplayMode::Soil,
         ] {
             let outcome = click_control(&mut state, Control::DisplayMode(mode), false);
             assert!(outcome.changed);
@@ -2156,10 +2169,32 @@ mod tests {
         // Clicking the already selected mode is a no-op.
         let outcome = click_control(
             &mut state,
-            Control::DisplayMode(ParticleDisplayMode::Hybrid),
+            Control::DisplayMode(ParticleDisplayMode::Soil),
             false,
         );
         assert_eq!(outcome, EditorOutcome::default());
+    }
+
+    #[test]
+    fn display_mode_buttons_are_numbered_in_soil_spheres_both_order() {
+        let state = EditorState::default();
+        let layout = state.build_layout(1_280, 720, 1.0);
+        let row = layout
+            .rows
+            .iter()
+            .find(|row| matches!(&row.kind, RowKind::Display { .. }))
+            .expect("display mode row exists");
+        let buttons: Vec<_> = row.buttons().iter().map(|button| &button.label).collect();
+        assert_eq!(buttons, ["1 SOIL", "2 SPHERES", "3 BOTH"]);
+        let controls: Vec<_> = row.buttons().iter().map(|button| button.control).collect();
+        assert_eq!(
+            controls,
+            [
+                Control::DisplayMode(ParticleDisplayMode::Soil),
+                Control::DisplayMode(ParticleDisplayMode::Spheres),
+                Control::DisplayMode(ParticleDisplayMode::Both),
+            ]
+        );
     }
 
     #[test]
@@ -2247,7 +2282,7 @@ mod tests {
         let outcome = state.click(x as f64, y as f64, 1280, 720, 1.0, false);
         assert_eq!(outcome, EditorOutcome::default());
         assert_eq!(state.config(), before);
-        assert_eq!(state.display_mode(), ParticleDisplayMode::Hybrid);
+        assert_eq!(state.display_mode(), ParticleDisplayMode::Soil);
         // An empty click clears neither the staged settings nor the applied scene.
         assert!(!state.is_dirty());
     }
@@ -2410,18 +2445,23 @@ mod tests {
         assert!(outcome.changed);
         assert!((state.config().material.bond_damping - (before + 0.01)).abs() < 1.0e-4);
 
-        // The count row is now clipped at the top: its + button still overlaps the visible
-        // panel area, but a clipped row must be neither drawn nor interactive.
-        let clipped = layout
+        // Scroll just far enough to clip the count row at the top. Its + button still overlaps
+        // the visible panel area, but a clipped row must be neither drawn nor interactive.
+        let count_plus = layout
             .rows
             .iter()
             .find_map(|row| {
                 row.buttons()
                     .iter()
                     .find(|button| button.control == Control::ParticleCount { direction: 1 })
-                    .map(|button| button.rect.shifted(-layout.scroll))
+                    .map(|button| button.rect)
             })
             .expect("particle count + button exists");
+        let clipped_scroll = count_plus.y0 - PANEL_TOP + 1.0;
+        assert!(clipped_scroll > 0.0 && clipped_scroll <= layout.max_scroll());
+        state.scroll = clipped_scroll;
+        let layout = state.build_layout(width, height, 1.0);
+        let clipped = count_plus.shifted(-layout.scroll);
         assert!(clipped.y0 < PANEL_TOP && clipped.y1 > PANEL_TOP);
         let (x, y) = (
             (clipped.x0 + clipped.x1) * 0.5,
