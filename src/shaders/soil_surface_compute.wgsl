@@ -1,6 +1,9 @@
 // Renderer-only coarse soil surface. Particles remain the physical DEM bodies; this compute
-// pass splats the settled grain column tops into a low-resolution height/occupancy field.
-// Sparse falling grains stay below the occupancy threshold, so no skin follows the cloud.
+// pass splats the grain column tops into a low-resolution height/occupancy field. Normally
+// only slow grains contribute, so sparse falling grains stay below the occupancy threshold
+// and no skin follows the cloud. A clod that has landed is handed to this pass directly:
+// its members are already hidden from the volumetric and billboard renderers and become
+// soil on the frame of impact, even while their grains still carry impact velocity.
 
 const SOIL_GRID_SIZE: u32 = 192u;
 
@@ -13,6 +16,18 @@ struct Particle {
     angular_velocity: vec3<f32>,
     clump_seed: u32,
 }
+
+struct HybridNode {
+    cluster: u32,
+    density: u32,
+    flags: u32,
+    seed: u32,
+    material: u32,
+    reserved: u32,
+}
+
+const CLOD_MEMBER_FLAG: u32 = 4u;
+const NO_CLUSTER: u32 = 0xffffffffu;
 
 struct SoilSurfaceParams {
     // x = half extent (m), y = cell size, z = inverse cell size, w = splat radius.
@@ -32,6 +47,7 @@ const SURFACE_BASE_HEIGHT: f32 = -0.015;
 @group(1) @binding(1) var<storage, read_write> surface_heights: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> surface_density: array<atomic<u32>>;
 @group(1) @binding(3) var<storage, read_write> surface_state: array<vec4<f32>>;
+@group(1) @binding(4) var<storage, read> hybrid_nodes: array<HybridNode>;
 
 @compute @workgroup_size(64)
 fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
@@ -43,7 +59,14 @@ fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
         return;
     }
     let particle = particles[index];
-    if (dot(particle.velocity, particle.velocity) > surface_params.surface.z * surface_params.surface.z) {
+    let node = hybrid_nodes[index];
+    var landed_soil = false;
+    if ((node.flags & CLOD_MEMBER_FLAG) != 0u && node.cluster != NO_CLUSTER) {
+        landed_soil = (hybrid_nodes[node.cluster].reserved & 1u) != 0u;
+    }
+    if (!landed_soil
+        && dot(particle.velocity, particle.velocity)
+            > surface_params.surface.z * surface_params.surface.z) {
         return;
     }
     let top = max(0.0, particle.position.y + particle.radius * surface_params.surface.x);

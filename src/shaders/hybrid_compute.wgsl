@@ -4,8 +4,9 @@
 // spatial hash from the current physical positions, reclassifies each grain from its live
 // neighbourhood as a dense clod member or a sparse billboard, fits one ellipsoidal clod per
 // dense seed grain, compacts the clod/billboard lists into indirect draw counters and
-// integrates the renderer-owned crumb pool. Nothing is read back to the CPU and nothing
-// waits for the soil to settle: the classification is valid on the very first frame.
+// integrates the renderer-owned crumb pool. Nothing is read back to the CPU; the
+// classification is valid on the very first frame and a landed clod becomes soil without
+// a blended intermediate representation.
 //
 // Bind groups. The device requests the downlevel limits: at most four bind groups, at most
 // five storage bindings per bind group layout / shader stage. Storage is therefore split
@@ -62,8 +63,8 @@ struct HybridParams {
     // z = density radius (m), w = seed fraction in [0, 1].
     grid: vec4<f32>,
     // x = minimum dense neighbours, y = clod padding in grain radii,
-    // z = mean speed at which a landed clod starts collapsing into the soil bed (m/s),
-    // w = exponential settle/reform time constant in seconds.
+    // z = mean speed below which a compacting clod near the floor becomes soil (m/s),
+    // w = height above the floor within which that slow clod becomes soil (m).
     clods: vec4<f32>,
     // x = hash table size (power of two), y = hash mask, z = seed salt, w reserved.
     hash: vec4<u32>,
@@ -80,8 +81,8 @@ struct HybridNode {
     flags: u32,
     seed: u32,
     material: u32,
-    // Settled fraction [0, 1] stored as f32 bits. The value persists between frames so a
-    // landing clod compacts and merges into the ground gradually instead of popping away.
+    // Landing state bits: bit 0 = already became soil, bit 1 = this clod has moved fast
+    // enough to count as airborne. It persists between frames by seed index.
     reserved: u32,
 }
 
@@ -289,11 +290,11 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
 
     let appearance = appearances[index];
-    var settle = 0u;
+    var landing_state = 0u;
     if ((flags & (FLAG_DENSE | FLAG_SEED)) == (FLAG_DENSE | FLAG_SEED)) {
-        // Seed indices are stable for a given classification pass, so their previous settle
-        // progress is continuous even while member grains are still rearranging.
-        settle = previous_node.reserved;
+        // Seed indices are stable for a given classification pass, so a clod remembers that
+        // it has already been airborne (and, later, that it has become soil).
+        landing_state = previous_node.reserved;
     }
     hybrid_nodes[index] = HybridNode(
         cluster,
@@ -301,7 +302,7 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
         flags,
         appearance.seed,
         appearance.material,
-        settle,
+        landing_state,
     );
 }
 
@@ -403,6 +404,7 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
     var member_count = 0u;
     var sum = vec3<f32>(0.0);
     var sum_speed = 0.0;
+    var lowest_surface = 1.0e9;
     for (var dz = -1; dz <= 1; dz = dz + 1) {
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
@@ -420,12 +422,17 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
                     if (hybrid_nodes[other].cluster != index) {
                         continue;
                     }
-                    let other_position = particles[other].position;
+                    let other_particle = particles[other];
+                    let other_position = other_particle.position;
                     let other_cell = vec3<i32>(floor(other_position * inv_cell));
                     if (all(other_cell == cell)) {
                         member_count = member_count + 1u;
                         sum = sum + other_position;
-                        sum_speed = sum_speed + length(particles[other].velocity);
+                        sum_speed = sum_speed + length(other_particle.velocity);
+                        lowest_surface = min(
+                            lowest_surface,
+                            other_position.y - other_particle.radius,
+                        );
                     }
                 }
             }
@@ -438,17 +445,25 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     let inverse_count = 1.0 / f32(member_count);
     let centroid = sum * inverse_count;
-    // A dense cluster that stops translating or spinning compacts into the heightfield.
-    // The exponential history gives the same result at any frame rate and lets a clod that
-    // is kicked back into motion re-expand before its DEM grains can separate.
-    let settle_speed = max(params.clods.z, 0.05);
+    // A clod is volumetric soil only until it lands. Touching the floor, or slowing down
+    // near it after having been airborne, hands the same grains over to the soil renderer on
+    // this frame: its fitted clod is deactivated, and both `cull_billboards` and
+    // `splat_surface` see the soil bit through its seed node. There is no blended state.
+    let land_speed = max(params.clods.z, 0.05);
+    let land_depth = max(params.clods.w, 0.0);
     let mean_speed = sum_speed * inverse_count;
-    let settle_target = 1.0 - smoothstep(settle_speed * 0.30, settle_speed, mean_speed);
-    let settle_dt = clamp(frame.camera_right.w, 0.0, 0.05);
-    let settle_weight = 1.0 - exp(-settle_dt / max(params.clods.w, 0.01));
-    let previous_settle = clamp(bitcast<f32>(hybrid_nodes[index].reserved), 0.0, 1.0);
-    let settle = mix(previous_settle, settle_target, settle_weight);
-    hybrid_nodes[index].reserved = bitcast<u32>(settle);
+    let previous_state = hybrid_nodes[index].reserved;
+    let seen_fast = (previous_state & 2u) != 0u || mean_speed > land_speed * 1.5;
+    let touching_floor = lowest_surface <= grain.radius * 0.18;
+    let resting_near_floor = seen_fast
+        && mean_speed <= land_speed
+        && lowest_surface <= land_depth;
+    let landed = (previous_state & 1u) != 0u || touching_floor || resting_near_floor;
+    hybrid_nodes[index].reserved = select(0u, 1u, landed) | select(0u, 2u, seen_fast);
+    if (landed) {
+        clod_instances[index] = inactive_clod();
+        return;
+    }
 
     // Pass 2: symmetric covariance of the members around the centroid.
     var cxx = 0.0;
@@ -573,9 +588,10 @@ fn compact_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
 }
 
 // ---------------------------------------------------------------------------------------
-// 5. Billboard compaction for sparse grains. A grain that was claimed by a clod is skipped
-//    only when that clod instance is actually active; otherwise it falls back to a
-//    billboard, so no physical grain is ever dropped from the frame.
+// 5. Billboard compaction for sparse grains. A grain claimed by an airborne clod is inside
+//    that volumetric mesh and is skipped. A landed clod is no longer volumetric: its grains
+//    are handed to the soil heightfield, so they are not turned back into loose billboards.
+//    A dense grain whose seed never produced a clod still falls back to a billboard.
 // ---------------------------------------------------------------------------------------
 @compute @workgroup_size(64)
 fn cull_billboards(@builtin(global_invocation_id) invocation: vec3<u32>) {
@@ -585,9 +601,12 @@ fn cull_billboards(@builtin(global_invocation_id) invocation: vec3<u32>) {
         return;
     }
     let node = hybrid_nodes[index];
-    if ((node.flags & FLAG_CLOD_MEMBER) != 0u && node.cluster != INVALID
-        && clod_instances[node.cluster].identity.w != 0u) {
-        return;
+    if ((node.flags & FLAG_CLOD_MEMBER) != 0u && node.cluster != INVALID) {
+        let clod_active = clod_instances[node.cluster].identity.w != 0u;
+        let clod_landed = (hybrid_nodes[node.cluster].reserved & 1u) != 0u;
+        if (clod_active || clod_landed) {
+            return;
+        }
     }
     let particle = particles[index];
     let clip = frame.view_proj * vec4<f32>(particle.position, 1.0);

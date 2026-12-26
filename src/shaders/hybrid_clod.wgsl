@@ -6,8 +6,8 @@
 // 3D geometry (opaque, depth-writing, shadow-casting). Material palette, appearance seed
 // and lighting match the original particle shader.
 //
-// Group 0: ParticleFrame uniform. Group 1: clod instances, compacted clod index list and the
-// per-seed settle records. Group 2: directional shadow map and comparison sampler.
+// Group 0: ParticleFrame uniform. Group 1: clod instances and the compacted clod index list.
+// Group 2: directional shadow map and comparison sampler.
 
 struct ClodInstance {
     center: vec4<f32>,
@@ -15,16 +15,6 @@ struct ClodInstance {
     axis_y: vec4<f32>,
     axis_z: vec4<f32>,
     identity: vec4<u32>,
-}
-
-struct HybridNode {
-    cluster: u32,
-    density: u32,
-    flags: u32,
-    seed: u32,
-    material: u32,
-    // f32 bits: settled fraction [0, 1] from `fit_clods`.
-    reserved: u32,
 }
 
 struct ParticleMaterial {
@@ -53,7 +43,6 @@ struct ParticleFrame {
 @group(0) @binding(0) var<uniform> frame: ParticleFrame;
 @group(1) @binding(0) var<storage, read> clod_instances: array<ClodInstance>;
 @group(1) @binding(1) var<storage, read> clod_list: array<u32>;
-@group(1) @binding(2) var<storage, read> hybrid_nodes: array<HybridNode>;
 @group(2) @binding(0) var shadow_map: texture_depth_2d;
 @group(2) @binding(1) var shadow_sampler: sampler_comparison;
 
@@ -69,7 +58,6 @@ struct VertexOutput {
     @location(2) detail_position: vec3<f32>,
     @location(3) @interpolate(flat) material_index: u32,
     @location(4) @interpolate(flat) grain_seed: u32,
-    @location(5) @interpolate(flat) settle: f32,
 }
 
 struct ShadowOutput {
@@ -212,7 +200,8 @@ fn shadow_visibility(world_position: vec3<f32>, normal: vec3<f32>, light_directi
 
 // --- Clod shape ---
 // Local clod space uses the principal axes as the x/y/z basis and metres as units. The
-// ellipsoid semi-axes come from `instance.axis_*.w`.
+// ellipsoid semi-axes come from `instance.axis_*.w`. A clod is only drawn while airborne;
+// once it becomes soil `fit_clods` removes its instance instead of morphing this mesh.
 fn clod_extent(instance: ClodInstance) -> vec3<f32> {
     return vec3<f32>(instance.axis_x.w, instance.axis_y.w, instance.axis_z.w);
 }
@@ -275,53 +264,6 @@ fn clod_world_normal(local_normal: vec3<f32>, instance: ClodInstance) -> vec3<f3
     );
 }
 
-fn clod_settle(clod_index: u32) -> f32 {
-    return clamp(bitcast<f32>(hybrid_nodes[clod_index].reserved), 0.0, 1.0);
-}
-
-fn settle_ease(settle: f32) -> f32 {
-    let eased = clamp(settle, 0.0, 1.0);
-    return eased * eased * (3.0 - 2.0 * eased);
-}
-
-fn clod_world_half_height(instance: ClodInstance) -> f32 {
-    return abs(instance.axis_x.y) * instance.axis_x.w
-        + abs(instance.axis_y.y) * instance.axis_y.w
-        + abs(instance.axis_z.y) * instance.axis_z.w;
-}
-
-// A landing clod loses vertical relief and spreads sideways like dumped soil. Anchoring the
-// scale at its lowest world-space point keeps its footprint on the floor while the top sinks
-// through the heightfield skin that is growing from the same settled grains. At settle = 1
-// only a flat, wide patch remains below the continuous soil surface.
-fn settled_world_position(
-    world_position: vec3<f32>,
-    instance: ClodInstance,
-    settle: f32,
-) -> vec3<f32> {
-    let eased = settle_ease(settle);
-    let vertical_scale = 1.0 - 0.86 * eased;
-    let horizontal_scale = 1.0 + 0.22 * eased;
-    let bottom = instance.center.y - clod_world_half_height(instance);
-    var result = world_position;
-    result.y = bottom + (world_position.y - bottom) * vertical_scale;
-    let offset = world_position.xz - instance.center.xz;
-    result.x = instance.center.x + offset.x * horizontal_scale;
-    result.z = instance.center.z + offset.y * horizontal_scale;
-    return result;
-}
-
-fn settled_world_normal(normal: vec3<f32>, settle: f32) -> vec3<f32> {
-    let eased = settle_ease(settle);
-    let vertical_scale = max(1.0 - 0.86 * eased, 0.05);
-    let horizontal_scale = 1.0 + 0.22 * eased;
-    return normalize(vec3<f32>(
-        normal.x / horizontal_scale,
-        normal.y / vertical_scale,
-        normal.z / horizontal_scale,
-    ));
-}
-
 @vertex
 fn vs_main(
     input: VertexInput,
@@ -329,27 +271,18 @@ fn vs_main(
 ) -> VertexOutput {
     let clod_index = clod_list[instance_index];
     let instance = clod_instances[clod_index];
-    let settle = clod_settle(clod_index);
     let unit = normalize(input.position);
     let seed = instance.identity.x;
     let surface = clod_surface(unit, instance, seed);
-    let world_position = settled_world_position(
-        clod_world_position(surface.local, instance),
-        instance,
-        settle,
-    );
+    let world_position = clod_world_position(surface.local, instance);
 
     var output: VertexOutput;
     output.clip_position = frame.view_proj * vec4<f32>(world_position, 1.0);
     output.world_position = world_position;
-    output.world_normal = settled_world_normal(
-        clod_world_normal(surface.normal, instance),
-        settle,
-    );
+    output.world_normal = clod_world_normal(surface.normal, instance);
     output.detail_position = surface.local;
     output.material_index = instance.identity.y;
     output.grain_seed = seed;
-    output.settle = settle;
     return output;
 }
 
@@ -360,20 +293,9 @@ fn vs_shadow(
 ) -> ShadowOutput {
     let clod_index = clod_list[instance_index];
     let instance = clod_instances[clod_index];
-    let settle = clod_settle(clod_index);
-    if (settle >= 0.90) {
-        // The flattened remnant lies below the soil skin and must not leave a floating shadow.
-        var clipped: ShadowOutput;
-        clipped.clip_position = vec4<f32>(3.0, 3.0, 3.0, 1.0);
-        return clipped;
-    }
     let unit = normalize(input.position);
     let surface = clod_local_point(unit, clod_extent(instance), instance.identity.x);
-    let world_position = settled_world_position(
-        clod_world_position(surface, instance),
-        instance,
-        settle,
-    );
+    let world_position = clod_world_position(surface, instance);
     var output: ShadowOutput;
     output.clip_position = frame.shadow_view_proj * vec4<f32>(world_position, 1.0);
     return output;
@@ -383,10 +305,9 @@ fn vs_shadow(
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let material = frame.materials[input.material_index];
     let seed = input.grain_seed;
-    let settle = smoothstep(0.20, 0.95, input.settle);
 
     // All texture detail is evaluated in clod-local metric space, so it stays glued to the
-    // physics-driven clod while grains and fragments move, merge and split.
+    // physics-driven clod while grains and fragments move and split.
     let p = input.detail_position * 16.0 + detail_seed_offset(seed);
     let clumps = value_noise3(p);
     let grains = value_noise3(p * 2.7 + vec3<f32>(9.2, 3.1, 5.7));
@@ -407,12 +328,6 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 
     var albedo = mix(material.color_a.rgb, material.color_b.rgb, mottling)
         * mix(0.86, 1.08, mottling);
-    // As the clod slumps into the bed its surface colour should converge on the continuous
-    // soil-skin palette instead of ending as a differently coloured patch of gravel.
-    let bed_material = frame.materials[1];
-    let bed_albedo = mix(bed_material.color_a.rgb, bed_material.color_b.rgb, mottling)
-        * mix(0.86, 1.08, mottling);
-    albedo = mix(albedo, bed_albedo, settle * 0.90);
     albedo *= 1.0 + flecks * material.grain.w;
     let cavities = 1.0 - smoothstep(0.20, 0.52, height);
     albedo *= 1.0 - cavities * 0.22;
@@ -433,8 +348,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         0.08,
         1.0,
     );
-    roughness = mix(roughness, 0.87, settle);
-    let metallic = clamp(material.pbr.y, 0.0, 1.0) * (1.0 - settle);
+    let metallic = clamp(material.pbr.y, 0.0, 1.0);
 
     let light_direction = normalize(frame.light_direction.xyz);
     let view_direction = normalize(frame.camera_position.xyz - input.world_position);

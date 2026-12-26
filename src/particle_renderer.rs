@@ -65,8 +65,10 @@ const SOIL_SURFACE_TOP_FRACTION: f32 = 0.15;
 const SOIL_SURFACE_MAX_SPEED: f32 = 0.5;
 /// Short start-up guard so the initial rest pose of the airborne clod cannot splat itself a
 /// floating skin. After that the skin follows every newly slowed grain immediately and its
-/// history buffer eases the height in over a few frames instead of popping into place.
-const SOIL_SURFACE_SETTLE_SECONDS: f32 = 0.35;
+/// history buffer eases the height in over a few frames instead of popping into place. This
+/// stays below the flight time of the lowest configurable 0.5 m drop (~0.32 s), so even that
+/// clod has a ready soil layer on the frame it touches the floor.
+const SOIL_SURFACE_SETTLE_SECONDS: f32 = 0.20;
 /// Temporal response of the renderer-only soil skin (1/s). Rising columns grow faster than
 /// abandoned columns retreat, which lets a collapsing heap stay connected between frames.
 const SOIL_SURFACE_RISE_RATE: f32 = 8.0;
@@ -96,10 +98,11 @@ const HYBRID_SEED_FRACTION: f32 = 0.065;
 const HYBRID_MIN_DENSE_NEIGHBORS: u32 = 3;
 /// Extra clod semi-axis in grain radii; overlapping fitted clods read as one bulky mass.
 const HYBRID_CLOD_PADDING: f32 = 0.80;
-/// A dense clod whose member grains average below this speed starts collapsing into the
-/// settled soil bed. The 0.32 s exponential response stays frame-rate independent.
-const HYBRID_SETTLE_SPEED: f32 = 0.95;
-const HYBRID_SETTLE_TIME: f32 = 0.32;
+/// A dense clod that has been airborne becomes soil as soon as it touches the floor, or when
+/// its average speed drops below this threshold near the floor. Its fitted clod mesh is
+/// hidden on that frame; the grains continue as billboards and the soil heightfield.
+const HYBRID_LAND_SPEED: f32 = 0.95;
+const HYBRID_LAND_DEPTH: f32 = 0.75;
 const HYBRID_SEED_SALT: u32 = 0x68bc_21eb;
 const HYBRID_WORKGROUP_SIZE: u32 = 64;
 /// Impact-debris tuning (renderer-owned crumbs, see `emit_crumbs`/`integrate_crumbs`).
@@ -153,8 +156,8 @@ struct HybridParamsGpu {
     /// x = claim radius (m, hash cell size), y = 1 / claim radius, z = density radius (m),
     /// w = seed fraction.
     grid: [f32; 4],
-    /// x = minimum dense neighbours, y = clod padding in grain radii, z = settle speed,
-    /// w = settle time constant.
+    /// x = minimum dense neighbours, y = clod padding in grain radii, z = landing speed,
+    /// w = landing height above the floor.
     clods: [f32; 4],
     /// x = hash table size, y = hash mask, z = seed salt, w reserved.
     hash: [u32; 4],
@@ -475,6 +478,7 @@ impl ParticleGpuRenderer {
                 storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
                 storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(4, wgpu::ShaderStages::COMPUTE, true),
             ],
         );
         let soil_surface_draw_layout = bind_group_layout(
@@ -1578,6 +1582,10 @@ impl ParticleGpuRenderer {
                         binding: 3,
                         resource: self.soil_surface_state_buffer.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.hybrid_nodes_buffer.as_entire_binding(),
+                    },
                 ],
             });
         let cull_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2337,8 +2345,8 @@ fn hybrid_params_for(table_size: usize) -> HybridParamsGpu {
         clods: [
             HYBRID_MIN_DENSE_NEIGHBORS as f32,
             HYBRID_CLOD_PADDING,
-            HYBRID_SETTLE_SPEED,
-            HYBRID_SETTLE_TIME,
+            HYBRID_LAND_SPEED,
+            HYBRID_LAND_DEPTH,
         ],
         hash: [table_size, table_size - 1, HYBRID_SEED_SALT, 0],
         crumbs: [
@@ -2604,8 +2612,8 @@ mod tests {
         assert!(soil_surface_ready(SOIL_SURFACE_SETTLE_SECONDS));
         const {
             assert!(
-                SOIL_SURFACE_SETTLE_SECONDS < 0.64,
-                "the soil skin must already be tracking impact before the clod lands"
+                SOIL_SURFACE_SETTLE_SECONDS < 0.30,
+                "the soil skin must already be tracking impact before even a 0.5 m drop lands"
             );
             assert!(SOIL_SURFACE_RISE_RATE > SOIL_SURFACE_FALL_RATE);
         }
@@ -2905,8 +2913,8 @@ mod tests {
         assert!((params.grid[1] * params.grid[0] - 1.0).abs() < 1.0e-6);
         assert!(params.grid[3] > 0.0 && params.grid[3] < 1.0);
         assert!(params.clods[0] >= 1.0 && params.clods[1] >= 0.0);
-        assert_eq!(params.clods[2], HYBRID_SETTLE_SPEED);
-        assert_eq!(params.clods[3], HYBRID_SETTLE_TIME);
+        assert_eq!(params.clods[2], HYBRID_LAND_SPEED);
+        assert_eq!(params.clods[3], HYBRID_LAND_DEPTH);
         assert_eq!(params.hash[0], 16_384);
         assert_eq!(params.hash[1], 16_383);
         assert_ne!(params.hash[2], 0);
@@ -3080,8 +3088,8 @@ mod tests {
         let total = dense_particles.len() as u32;
         assert_eq!(total, dense_count + sparse_count);
 
-        // In-flight frame: effect_time is still zero, so the old settle-delayed soil skin is
-        // not allowed to form. The hybrid representation must already be complete.
+        // In-flight frame: effect_time is still zero, so the delayed soil skin is not
+        // allowed to form. The hybrid representation must already be complete.
         renderer.last_particle_count = Some(dense_particles.len());
         renderer.pending_reset = false;
         renderer.effect_time = 0.0;
@@ -3172,7 +3180,7 @@ mod tests {
         assert_eq!(members_total + billboard_count, total);
 
         // Same grains pushed apart: the GPU reclassifies them from current positions, so
-        // clods dissolve into billboards without any settle delay or CPU readback.
+        // clods dissolve into billboards without any CPU readback.
         render_test_frame(
             &device,
             &queue,
@@ -3244,9 +3252,9 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_gpu_landed_clods_settle_gradually_with_the_soil_history() {
+    fn hybrid_gpu_airborne_clods_become_soil_on_contact_without_a_blended_pose() {
         let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping clod settle test");
+            eprintln!("no compute adapter; skipping clod landing test");
             return;
         };
         let mut renderer =
@@ -3260,86 +3268,116 @@ mod tests {
                     particles.push(test_particle_at(
                         [
                             -1.0 + ix as f32 * 0.125,
-                            0.065 + iy as f32 * 0.125,
+                            1.5 + iy as f32 * 0.125,
                             -0.2 + iz as f32 * 0.125,
                         ],
-                        [0.0; 3],
+                        [0.0, -6.0, 0.0],
                         index,
                     ));
                 }
             }
         }
+        let total = particles.len() as u32;
 
         renderer.last_particle_count = Some(particles.len());
         renderer.pending_reset = false;
         renderer.effect_time = SOIL_SURFACE_SETTLE_SECONDS + 0.05;
-        let render_step = |renderer: &mut ParticleGpuRenderer| {
-            // `render_world` clamps the real frame delta to 50 ms. Backdating the effect clock
-            // makes the test step deterministic without sleeping in wall-clock time.
-            renderer.last_effect_instant =
-                Some(Instant::now() - std::time::Duration::from_millis(50));
-            render_test_frame(
-                &device,
-                &queue,
-                renderer,
-                &particles,
-                &frame,
-                ParticleDisplayMode::Soil,
-            );
-            let nodes: Vec<HybridNodeGpu> =
-                read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
-            let state: Vec<[f32; 4]> =
-                read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
-            let settle = nodes
-                .iter()
-                .map(|node| f32::from_bits(node.reserved))
-                .fold(0.0_f32, f32::max);
-            let coverage = state.iter().map(|cell| cell[1]).fold(0.0_f32, f32::max);
-            (settle, coverage)
-        };
+        let render_airborne =
+            |renderer: &mut ParticleGpuRenderer, particles: &[simp_particles::Particle]| {
+                render_test_frame(
+                    &device,
+                    &queue,
+                    renderer,
+                    particles,
+                    &frame,
+                    ParticleDisplayMode::Soil,
+                );
+            };
 
-        let (settle_first, coverage_first) = render_step(&mut renderer);
+        // A moving dense group above the floor is a volumetric clod. The "seen fast" bit is
+        // remembered, but the landing bit must stay clear while it is still in flight.
+        render_airborne(&mut renderer, &particles);
+        let nodes: Vec<HybridNodeGpu> = read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        let clods_airborne = read_instance_count(&device, &queue, &renderer.clod_indirect_buffer);
+        let billboards_airborne =
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer);
         assert!(
-            settle_first > 0.05 && settle_first < 0.5,
-            "clod must begin settling gradually, got {settle_first}"
+            clods_airborne >= 2,
+            "airborne dense group must render clods"
         );
-        assert!(
-            coverage_first > 0.05,
-            "smoothed soil history must begin growing during impact"
-        );
+        assert!(billboards_airborne < total);
+        assert!(nodes.iter().any(|node| node.reserved & 2 != 0));
+        assert!(nodes.iter().all(|node| node.reserved & 1 == 0));
 
-        let mut previous_settle = settle_first;
-        let mut last_settle = settle_first;
-        let mut last_coverage = coverage_first;
-        for _ in 0..24 {
-            let (settle, coverage) = render_step(&mut renderer);
-            assert!(
-                settle >= previous_settle - 1.0e-4,
-                "settle progress must not jump backwards while the clod stays at rest"
-            );
-            previous_settle = settle;
-            last_settle = settle;
-            last_coverage = coverage;
+        // Ground contact on the next frame switches the representation immediately: every
+        // fitted clod disappears in the same frame it lands, so no clod is ever blended into
+        // the soil bed. Its grains are absorbed by the heightfield rather than becoming a
+        // heap of loose billboards.
+        for particle in &mut particles {
+            particle.position[1] -= 1.5 - 0.065;
+            particle.velocity = [0.0; 3];
         }
-        assert!(
-            last_settle > 0.85,
-            "a landed motionless clod must collapse into the soil bed, got {last_settle}"
+        renderer.last_effect_instant = Some(Instant::now() - std::time::Duration::from_millis(50));
+        render_airborne(&mut renderer, &particles);
+        let landed_nodes: Vec<HybridNodeGpu> =
+            read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.clod_indirect_buffer),
+            0,
+            "a landed clod must not keep rendering as a volumetric object"
         );
+        let orphaned_dense = landed_nodes[..total as usize]
+            .iter()
+            .filter(|node| node.flags & 4 == 0)
+            .count() as u32;
+        assert!(orphaned_dense > 0 && orphaned_dense < total);
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer),
+            orphaned_dense,
+            "landed clod members must become soil, not loose billboards; only dense grains without a clod stay billboards"
+        );
+        assert!(landed_nodes.iter().any(|node| node.reserved & 1 != 0));
+        let state: Vec<[f32; 4]> = read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
         assert!(
-            last_coverage > 0.8,
-            "the smoothed soil skin must cover the settled clod, got {last_coverage}"
+            state.iter().any(|cell| cell[1] > 0.0),
+            "the soil heightfield must start covering the landing site"
+        );
+        let landed_density = read_u32(&device, &queue, &renderer.soil_surface_density_buffer);
+        assert!(
+            landed_density.iter().any(|value| *value > 0),
+            "landed grains must feed the soil heightfield on the impact frame"
         );
 
-        // A new particle world must not inherit the settled pose or its smoothed heightfield.
-        renderer.reset_effects();
-        render_test_frame(
-            &device,
-            &queue,
-            &mut renderer,
-            &particles,
-            &frame,
-            ParticleDisplayMode::Soil,
+        // Once a clod has become soil it stays soil; snapping it back above the floor with a
+        // fast velocity must not resurrect a volumetric clod.
+        for particle in &mut particles {
+            particle.position[1] += 2.0;
+            particle.velocity = [0.0, 6.0, 0.0];
+        }
+        render_airborne(&mut renderer, &particles);
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.clod_indirect_buffer),
+            0,
+            "a clod that has become soil must not switch representation again"
         );
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer),
+            orphaned_dense,
+            "soil from a landed clod must stay in the heightfield while it moves"
+        );
+        let moved_density = read_u32(&device, &queue, &renderer.soil_surface_density_buffer);
+        assert!(
+            moved_density.iter().any(|value| *value > 0),
+            "fast soil from an already-landed clod must remain in the heightfield"
+        );
+
+        // A new particle world must not inherit the landed state or its smoothed heightfield.
+        for particle in &mut particles {
+            particle.position[1] += 2.0;
+            particle.velocity = [0.0; 3];
+        }
+        renderer.reset_effects();
+        render_airborne(&mut renderer, &particles);
         let reset_nodes: Vec<HybridNodeGpu> =
             read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
         let reset_state: Vec<[f32; 4]> =
@@ -3349,6 +3387,7 @@ mod tests {
             .take(particles.len())
             .all(|node| node.reserved == 0));
         assert!(reset_state.iter().all(|cell| cell[1] == 0.0));
+        assert!(read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) >= 2);
     }
 
     #[test]

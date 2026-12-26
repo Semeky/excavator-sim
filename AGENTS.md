@@ -35,12 +35,13 @@
   свободный полёт, удар/сон CPU-комка из 384 частиц и GPU-комка из 512 частиц.
   GPU-тесты создают headless-адаптер, если он есть, и пропускаются без него;
   `cargo test -p simp-particles` без `--features gpu` компилирует только CPU-ядро.
-- Визуально проверено на Windows 11 с release-сборкой: падение связного комка с 2.0 м в
-  режиме 1 Soil (комки, билборды, пыль и крошка видны в полёте и при ударе), плавное
-  расплющивание осевших комков в грунт одновременно с нарастанием корки и осевшая куча,
+- Ранее в окне Windows 11 с release-сборкой проверялись: падение связного комка с 2.0 м в
+  режиме 1 Soil (комки, билборды, пыль и крошка видны в полёте и при ударе), осевшая куча,
   режимы 2 Spheres (только сферы) и 3 Both (грунт и сферы),
   переключение режимов клавишами 1/2/3 и F1/F2/F3, клики
   редактора (пресет, плотность, число частиц, высота, Restart, режимы отображения) и Esc.
+  После последнего изменения перехода комка в грунт интерактивное окно не перепроверялось:
+  проверены offscreen-кадры реального рендерера 1280×720 (полёт, удар, осевшая куча) и GPU-тесты.
   Linux и macOS не проверялись; не заявляй об их проверке без фактического запуска.
 - CI не настроен: все проверки запускай локально.
 
@@ -88,7 +89,7 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `src/sphere.rs` | `sphere_geometry_with`: UV-сфера с настраиваемой тессиляцией для трёх LOD; `rock_geometry`: гранёная икосфера с плоскими нормалями и общей радиальной функцией для трёх LOD. Старые `sphere_geometry` и константы 20×10 оставлены под `cfg(test)`. |
 | `src/scene.rs` | Демо-сцена: `World`, три куба, плоскость, цвета, `Scene::render_boxes()`. Здесь меняют стартовые позы и визуальную палитру. |
 | `src/renderer.rs` | `wgpu`: surface, adapter/device, depth-текстура и её копия для мягкой пыли, пайплайны кубов и HUD. API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов, `render_particles(source, boxes, fps, scale, overlay_vertices, display_mode)` и `reset_particle_effects()`. FPS-вершины и overlay редактора пишутся в один UI-vertex buffer и рисуются в HUD-проходе после мира. Вся визуализация частиц делегирована `ParticleGpuRenderer`; здесь общие `InstanceRaw`/vertex-атрибуты и `box_instances`. |
-| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли/предыдущих скоростей. Добавлены GPU-гибрид: spatial hash/классификация/fit и compact комков/билбордов, пайплайны комков/билбордов/крошки и их shadow-варианты; renderer-owned `HybridParamsGpu` (80 Б), `HybridNodeGpu` (24), `ClodInstanceGpu`/`CrumbGpu` (по 80), indirect-счётчики, пул `CRUMB_CAPACITY=1024`; `render_world(..., clear_color, display_mode)` выбирает `shows_soil()`/`shows_spheres()`. Дополнительно строит визуальную высотную «корку»: compute splat медленных частиц в 192×192, heightfield-пайплайн и буферы высот/плотности. Второй compute `settle_surface` сглаживает её в буфере истории `vec4(height, coverage, ...)` (подъём/спад 8 / 2.5 с⁻¹); комок хранит долю оседания в `HybridNodeGpu.reserved`, а `fit_clods` интегрирует её по средней скорости членов (`HYBRID_SETTLE_SPEED=0.95`, `HYBRID_SETTLE_TIME=0.32`). Держит `ParticleFrameUniform` (592 Б), `SoilSurfaceParams` (48 Б, добавлен `motion: [dt, rise, fall, 0]`), `DustParticleGpu` (64) и static assert'ы ABI/indirect. `SoilSurfaceParams.surface.w` — флаг разрешения корки (`soil_surface_ready(effect_time)`, 0.35 с). При reset/hybrid-off чистит `hybrid_nodes` и историю корки. GPU-тесты проверяют классификацию/крошку/режимы, рост capacity и постепенное оседание вместе с историей корки; полный гибрид не зависит от флага корки. |
+| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли/предыдущих скоростей. Добавлены GPU-гибрид: spatial hash/классификация/fit и compact комков/билбордов, пайплайны комков/билбордов/крошки и их shadow-варианты; renderer-owned `HybridParamsGpu` (80 Б), `HybridNodeGpu` (24), `ClodInstanceGpu`/`CrumbGpu` (по 80), indirect-счётчики, пул `CRUMB_CAPACITY=1024`; `render_world(..., clear_color, display_mode)` выбирает `shows_soil()`/`shows_spheres()`. Дополнительно строит визуальную высотную «корку»: compute splat медленных частиц и зёрен севших комков в 192×192, heightfield-пайплайн и буферы высот/плотности. Второй compute `settle_surface` сглаживает её в буфере истории `vec4(height, coverage, ...)` (подъём/спад 8 / 2.5 с⁻¹). Комок хранит биты состояния в `HybridNodeGpu.reserved`; `fit_clods` при касании пола или после торможения у пола деактивирует объёмный комок без промежуточного состояния (`HYBRID_LAND_SPEED=0.95`, `HYBRID_LAND_DEPTH=0.75`), а `cull_billboards` не возвращает его зёрна в билборды. `soil_surface_compute` получает `hybrid_nodes` пятым storage-binding и безусловно принимает зёрна севших комков. Держит `ParticleFrameUniform` (592 Б), `SoilSurfaceParams` (48 Б, `motion: [dt, rise, fall, 0]`), `DustParticleGpu` (64) и static assert'ы ABI/indirect. `SoilSurfaceParams.surface.w` — флаг разрешения корки (`soil_surface_ready(effect_time)`, 0.20 с). При reset/hybrid-off чистит `hybrid_nodes` и историю корки. GPU-тесты проверяют классификацию/крошку/режимы, рост capacity и немедленную передачу комка в грунт с сохранением состояния до рестарта; полный гибрид не зависит от флага корки. |
 | `src/particle_visuals.rs` | Чистые данные внешности: `MATERIAL_DEFINITIONS` (sand/soil/gravel/stone, включая силу микрорельефа и вкраплений), `ParticleAppearance`, детерминированные `appearance_for_particle` и `material_for_particle`, `DEFAULT_PARTICLE_LOD`, `DUST_CAPACITY=2048`, `MAX_DUST_EMISSIONS_PER_FRAME=48`, `CRUMB_CAPACITY=1024`, `MAX_CRUMB_EMISSIONS_PER_FRAME=28`, перевод палитры из sRGB в линейный `ParticleMaterialGpu`. Не импортирует физику, `wgpu` или renderer. |
 | `src/cube.rs` | Процедурный куб: `CubeVertex`, 24 вершины, 36 индексов, плоские нормали, тесты ориентации. |
 | `src/math.rs` | `Vec3`, `Quat`, column-major `Mat4`; `look_at_rh`, `perspective_rh`, `from_trs`, `normal_matrix`. Внешней math-библиотеки нет. |
@@ -103,13 +104,13 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `src/shaders/particle.wgsl` | Инстансированные PBR-частицы: `vs_main`/`fs_main`/`vs_shadow`. `@group(0)` `ParticleFrame`, `@group(1)` read-only `array<Particle>` + `array<Appearance>`, `@group(2)` depth-текстура тени и comparison sampler. Геометрия приходит из mesh + `u32`-индекса частицы. `clump_lobe`/`clump_surface` строят огибающую объединения 2–4 перекрывающихся сфер по `particle.clump_seed`, поворачивают её кватернионом `particle.orientation`; appearance задаёт размер и эллипсоидальное сжатие. Фрагмент строит локальную 3D-фактуру (пятна, вкрапления, каверны, осевшую пыль) и bump-нормаль через `dpdx`/`dpdy`; свет — GGX + shadow PCF. |
 | `src/shaders/particle_cull.wgsl` | Compute-отсечение и LOD: читает префикс `ParticleFrame` (256 байт) и `Particle`/`Appearance`, пишет компактные индексы в `bucket_instances` и атомарно увеличивает `instance_count` в шести `DrawIndirect` (20 байт, как `wgpu::util::DrawIndexedIndirectArgs`). |
 | `src/shaders/particle_ground.wgsl` | Инстансированная земля сцены частиц: тот же формат вершин/инстансов, что у кубов, `ParticleFrame`, shadow map + comparison sampler; принимает тени частиц, процедурная вспаханная корка (нормали через `dpdx`/`dpdy`, комья, уплотнения и трещины). `cube.wgsl` не трогает. |
-| `src/shaders/soil_surface_compute.wgsl` | Renderer-only compute: `splat_surface` отбирает медленные частицы (`speed < 0.5`) и атомарно splat-ит верх колонки в `192×192` heights/occupancy; `settle_surface` обновляет историю `surface_state: vec4(height, coverage, ...)` экспоненциальным сглаживанием (dt из `SoilSurfaceParams.motion.x`, 0.6..1.8 occupancy). Не влияет на DEM. |
-| `src/shaders/soil_surface.wgsl` | Renderer-only непрерывная визуальная поверхность кучи по сглаженной истории `surface_state`, PBR-шейдинг с Soil-палитрой, процедурными комьями и тенями частиц. Рисуется между землёй и частицами; осевшие комки расплющиваются под ней. |
+| `src/shaders/soil_surface_compute.wgsl` | Renderer-only compute: `splat_surface` отбирает медленные частицы (`speed < 0.5`) и членов севших комков (по `cluster`-seed и биту 0 в `reserved`) и атомарно splat-ит верх колонки в `192×192` heights/occupancy; `settle_surface` обновляет историю `surface_state: vec4(height, coverage, ...)` экспоненциальным сглаживанием (dt из `SoilSurfaceParams.motion.x`, 0.6..1.8 occupancy). Он читает `hybrid_nodes` пятым binding. Не влияет на DEM. |
+| `src/shaders/soil_surface.wgsl` | Renderer-only непрерывная визуальная поверхность кучи по сглаженной истории `surface_state`, PBR-шейдинг с Soil-палитрой, процедурными комьями и тенями частиц. Рисуется между землёй и частицами; после касания объёмный комок уже скрыт, его зёрна приходят сюда. |
 | `src/shaders/dust.wgsl` | Compute-эмиссия (`emit_dust`) и интеграция (`integrate_dust`) пыли. Читает `Particle`, предыдущие скорости и `DustState`; пишет read-write `DustParticle[2048]`. Хеш выбора материала обязан совпадать с `particle_visuals::material_for_particle`. |
 | `src/shaders/dust_render.wgsl` | Отдельный WGSL-модуль billboard-пыли: read-only `DustParticle`, камерные оси из `ParticleFrame`, доменно-искажённый двухмасштабный шум силуэта и плотности, направленное тонирование, alpha blending и мягкое пересечение по копии scene depth. Отделён от `dust.wgsl`, потому что vertex-stage не может биндить read-write storage. |
 | `src/shaders/ui.wgsl` | Проход экранных вершин HUD в NDC; цвета уже линейные. |
-| `src/shaders/hybrid_compute.wgsl` | Renderer-only compute гибрида и крошки: `build_hash` (ячейка claim radius, atomic linked lists), `classify_particles` (соседи в 2.6r, плотность ≥3, seed 6.5 %, ближайший seed; переносит `reserved`-прогресс seed-узла), `fit_clods` (три прохода по членам: центроид, ковариация, Jacobi-оси, extents ≤7r, средняя скорость; без фиксированного лимита зёрен; обновляет `settle` в `HybridNode.reserved` как f32-биты по `params.clods.z/w`), `compact_clods`, `cull_billboards`, `emit_crumbs`, `integrate_crumbs`. Bind groups 0..3: frame+HybridParams; particles/hash/nodes/appearances/clod_instances; clod+billboard lists/indirect; prev velocities/crumb state/pool. Каждый entry point статически использует ≤5 storage — лимит устройства не поднимается. |
-| `src/shaders/hybrid_clod.wgsl` | Объёмные комки: деформация LOD0-сферы в бугристый эллипсоид по главным осям и seed, GGX+3×3 PCF, процедурные пятна/вкрапления/впадины/пыль, material из `ParticleFrame.materials`; читает `hybrid_nodes[clod].reserved` и по доле оседания плавно сжимает вертикальный рельеф (до 86 %), расширяет footprint (22 %), подтягивает альбедо/roughness к Soil-корке и отключает тень после 0.9; `vs_main`/`fs_main`/`vs_shadow`. |
+| `src/shaders/hybrid_compute.wgsl` | Renderer-only compute гибрида и крошки: `build_hash` (ячейка claim radius, atomic linked lists), `classify_particles` (соседи в 2.6r, плотность ≥3, seed 6.5 %, ближайший seed; переносит `reserved` seed-узла с битами «был в воздухе»/«уже грунт»), `fit_clods` (три прохода по членам: центроид, ковариация, Jacobi-оси, extents ≤7r, средняя скорость и минимальная поверхность; без фиксированного лимита зёрен; при касании пола или торможении у пола по `params.clods.z/w` обновляет `reserved` и деактивирует комок), `compact_clods`, `cull_billboards` (пропускает членов активных и севших комков), `emit_crumbs`, `integrate_crumbs`. Bind groups 0..3: frame+HybridParams; particles/hash/nodes/appearances/clod_instances; clod+billboard lists/indirect; prev velocities/crumb state/pool. Каждый entry point статически использует ≤5 storage — лимит устройства не поднимается. |
+| `src/shaders/hybrid_clod.wgsl` | Объёмные комки: деформация LOD0-сферы в бугристый эллипсоид по главным осям и seed, GGX+3×3 PCF, процедурные пятна/вкрапления/впадины/пыль, material из `ParticleFrame.materials`; `vs_main`/`fs_main`/`vs_shadow`. Шейдер не читает состояние оседания и не морфит комок: как только он сел, `fit_clods` убирает его instance из indirect-списка, и комок не рисуется. |
 | `src/shaders/hybrid_billboard.wgsl` | Лёгкие 2D-билборды разреженных зёрен: 6 вершин, camera-facing чип с поворотом/аспектом, ragged alpha-cutout, процедурная 2D-фактура и нормаль, тени; read-only particles + appearance. |
 | `src/shaders/hybrid_crumbs.wgsl` | Рисование пула крошки: 24-вершинный октаэдр, вращение кватернионом, материал исходного зерна, flat-нормаль, тени/получение теней; пул и состояние читаются как storage. |
 | `crates/simp-particles/src/particle.rs` | `Particle` 64 байта: position/radius/velocity/mass @0–28, orientation vec4 @32, angular_velocity @48, clump_seed @60; `Pod/Zeroable`. Кватернион интегрируется из мировой угловой скорости и нормализуется; инерция прокси `0.4·m·r²`, помощь для контактной скорости/энергии. |
@@ -128,7 +129,7 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `crates/simp-particles/examples/gpu_clod_bench.rs` | Headless GPU-бенчмарк связного комка (feature `gpu`): те же аргументы, по умолчанию 2048/6 с/dry_soil; печатает x/y/z-границы, живые/оборванные связи, сон; периодически читает частицы и флаги. |
 | `crates/simp-particles/examples/gpu_bench.rs` | Прежний headless GPU-бенчмарк свободного `pour_pile` (12 288 частиц, 12 с); требует feature `gpu`. |
 | `README.md` | Пользовательская документация: запуск, физика, рендер, параметры, ручные проверки. Обновляй при изменении поведения. |
-| `docs/preview.png` | Реальный кадр 1280×720 release-сборки: осевшая куча в режиме 1 Soil — комки слились с непрерывным сглаженным грунтом — и панель редактора. |
+| `docs/preview.png` | Реальный кадр 1280×720 release-сборки: осевшая куча в режиме 1 Soil — непрерывный сглаженный грунт и отдельные зёрна-билборды — и панель редактора. |
 | `docs/falling.png` | Реальный кадр 1280×720: Soil-комок в полёте, пылевой след, редактор. |
 | `docs/dust.png` | Реальный кадр 1280×720: удар, пыль, разлёт и фрагменты, редактор. |
 | `docs/spheres.png` | Реальный кадр 1280×720: режим 2 Spheres — только исходные физические сферы на плоской земле, без корки/пыли/комков. |
@@ -218,8 +219,8 @@ CPU-путь остаётся эталоном и не ограничен чис
    (`ParticleGpuRenderer::render_world`) строго такой:
    1. очистить счётчики эмиссии пыли и крошки (первые 4 байта state, курсоры колец
       сохраняются), буферы высот/occupancy корки и головы hybrid-hash; при reset также
-      очистить `previous_velocities`, пулы пыли/крошки и `hybrid_nodes` (прогресс
-      оседания); при reset или выключенном hybrid очистить историю корки. Затем один
+      очистить `previous_velocities`, пулы пыли/крошки и `hybrid_nodes` (состояние
+      «был в воздухе»/«стал грунтом»); при reset или выключенном hybrid очистить историю корки. Затем один
       compute-проход: `integrate_dust` → (если Soil включён) `integrate_crumbs` →
       `build_hash` → `classify_particles` → `fit_clods` → `compact_clods` →
       `cull_billboards` → `emit_crumbs` → `emit_dust` → (если включены сферы)
@@ -227,8 +228,10 @@ CPU-путь остаётся эталоном и не ограничен чис
       `emit_crumbs` обязан идти до `emit_dust`, пока `previous_velocities` ещё хранит
       прошлый кадр; `cull_particles` не нужен в чистом Soil, а soil-классификация не
       зависит от флага корки. `classify_particles` переносит `reserved` seed-узла,
-      `fit_clods` обновляет по нему прогресс оседания, а `settle_surface` читает raw
-      heights/occupancy этого же кадра и обновляет историю после `splat_surface`;
+      `fit_clods` по нему и текущей геометрии решает, стал ли комок грунтом, и
+      деактивирует его instance; `cull_billboards` и `splat_surface` видят этот бит
+      в том же кадре. `settle_surface` читает raw heights/occupancy этого же кадра и
+      обновляет историю после `splat_surface`;
    2. shadow pass: очистить `Depth32Float` 2048×2048 в `1.0`, отрисовать гибридные комки и
       билборды (`Soil`/`Both`) и/или шесть indirect-бакетов физических сфер (`Spheres`/
       `Both`), сохранить карту; крошки тени не отбрасывают;
@@ -509,16 +512,17 @@ CPU-путь остаётся эталоном и не ограничен чис
       `particle.orientation`, а не из статического seed-угла. Радиальная поправка песка/
       земли только внутрь, ≤1, локальна; нормали — конечные разности той же функции.
       Визуальная высотная корка в `soil_surface*.wgsl` — отдельный слой: `192×192`,
-      half-extent 4.6 м, splat только частиц со скоростью <0.5, occupancy порог
-      smoothstep(0.6,1.8); `SOIL_SURFACE_TOP_FRACTION=0.15`, параметры в
+      half-extent 4.6 м, splat частиц со скоростью <0.5 и всех зёрен севших комков,
+      occupancy порог smoothstep(0.6,1.8); `SOIL_SURFACE_TOP_FRACTION=0.15`, параметры в
       `SoilSurfaceParams`, heights/occupancy очищаются каждый кадр, `clear` идёт до compute.
       Сырой splat сразу сглаживается `settle_surface` в отдельной истории
       `surface_state: vec4(height, coverage, target_coverage, 0)` (подъём/спад 8 / 2.5 с⁻¹,
       dt в `motion.x`), а `soil_surface.wgsl` читает уже историю. `surface.w` — 0/1-флаг:
       `splat_surface` выходит, пока `soil_surface_ready(effect_time)` ложно, то есть до
-      0.35 с после reset. Это защищает только начальную неподвижную позу комка в воздухе;
-      к удару (~0.64 с) корка уже готова следовать за замедлившимися зёрнами и плавно
-      нарастает, пока осевшие комки расплющиваются. История очищается при reset и при
+      0.20 с после reset. Это защищает только начальную неподвижную позу комка в воздухе;
+      к удару (даже при минимальной высоте 0.5 м, ~0.32 с) корка уже готова принять зёрна коснувшегося комка, даже пока
+      их скорость выше 0.5 м/с. Сглаживание относится только к самому грунту: объёмные
+      комки в нём не участвуют и не морфят. История очищается при reset и при
       выключенном hybrid (`Spheres`), raw heights/occupancy — всегда. Тест
       `soil_surface_starts_before_impact_instead_of_popping_in_later` фиксирует короткий
       порог, `visual_soil_surface_is_populated_by_slow_settled_grains` проверяет compute.
@@ -583,19 +587,23 @@ CPU-путь остаётся эталоном и не ограничен чис
       зёрна (≥3 соседа) и seed-центры (6.5 %, хэш от индекса), закрепляет плотных соседей
       за ближайшим seed в пределах 5.5·r, строит по ковариации/главным осям эллипсоид
       (все закреплённые зёрна, без фиксированного лимита; полуоси ≤7·r) и компактит комки/билборды в раздельные indirect-счётчики.
-      Плотное зерно без активного seed-комка обязано остаться билбордом; сумма покрытия
-      «участники комков + билборды» не теряет частицы. Всё пересчитывается каждый кадр:
-      никакого CPU readback, ожидания готовой корки или привязки классификации к осевшему полу.
-      Оседание комков тоже чисто визуальное: `classify_particles` переносит `reserved`
-      seed-узла, `fit_clods` считает среднюю скорость членов и экспоненциально меняет
-      `reserved` (f32-биты, 0..1) с постоянной `HYBRID_SETTLE_TIME=0.32` с; скорость
-      начала оседания `HYBRID_SETTLE_SPEED=0.95` передаётся через `HybridParams.clods.z`,
-      постоянная — в `.clods.w`. `hybrid_clod.wgsl` читает `hybrid_nodes[clod].reserved`:
-      при росте прогресса низ комка фиксируется, вертикальный размер сжимается до 14 %,
-      footprint расширяется до 122 %, нормаль пересчитывается обратной к этому масштабу,
-      альбедо/roughness/metallic приближаются к Soil-корке, тень отключается при 0.90.
-      Прогресс сбрасывается при рестарте и для seed вне плотного кластера; при повторном
-      движении комка цель становится 0 и он плавно восстанавливается.
+      Плотное зерно без активного seed-комка обязано остаться билбордом; участники
+      активного комка скрыты внутри его объёма, а участники севшего комка уходят в
+      высотную корку и не возвращаются в билборды. Сумма покрытия физических частиц
+      сохраняется: активный комок / корка / билборд. Всё пересчитывается каждый кадр:
+      никакого CPU readback и никакого ожидания готовой корки для классификации.
+      Переход комка в грунт — чисто визуальный и без промежуточного состояния:
+      `classify_particles` переносит `reserved` seed-узла (бит 0 — уже грунт, бит 1 — был
+      в воздухе); `fit_clods` видит касание пола (низ зёрен в пределах 0.18·r), либо
+      после быстрого полёта среднюю скорость не выше `HYBRID_LAND_SPEED=0.95` м/с при
+      низе не выше `HYBRID_LAND_DEPTH=0.75` м, выставляет бит 0 и пишет
+      неактивный `ClodInstance` (identity.w=0) в тот же кадр. `cull_billboards` пропускает
+      участников активного или севшего комка; `soil_surface_compute` безусловно splat-ит
+      участников севшего комка (через `cluster` и `reserved` seed-узла). `hybrid_clod.wgsl`
+      больше не читает состояние и не деформирует/перекрашивает/гасит тень постепенно:
+      комок либо целиком нарисован и отбрасывает тень, либо убран из indirect-списка.
+      `reserved` сбрасывается при рестарте (и для seed вне плотного кластера). Состояние
+      «стал грунтом» после посадки сохраняется до перезапуска.
       Гиблидные пайплайны берут те же материал/seed/палитру из `ParticleAppearance` и
       `ParticleFrame.materials`, что и физические сферы. Радиусы классификации подобраны
       под демо-радиус 0.065 м; при смене радиуса/масштаба пересматривай константы и тесты.
@@ -753,8 +761,9 @@ CPU-путь остаётся эталоном и не ограничен чис
       клики редактора и Restart/R, F1/F2/F3 для смены сцены, resize в широкий и портретный
       режимы и выход по Esc; для частиц также видны материалы, тени, пыль и крошка во время
       удара, а stderr не содержит ошибок валидации. Для Soil отдельно проверь, что в полёте
-      нет ожидания корки, после удара объёмные комки плавно расплющиваются и уходят под
-      нарастающую сглаженную корку, а Spheres остаётся отладочным исходным видом и не
+      нет ожидания корки, а после касания объёмный комок исчезает в том же кадре и его
+      зёрна сразу оказываются в сглаженной высотной корке (без расплющивания, смены цвета
+      или наложения объёма на грунт); Spheres остаётся отладочным исходным видом и не
       содержит грунтовых комков/билбордов/корки/пыли.
 - [ ] README/AGENTS и `docs/preview.png`/`docs/falling.png`/`docs/dust.png` актуальны, если изменилось
       видимое поведение или структура проекта.
