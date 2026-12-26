@@ -5,6 +5,7 @@ use crate::cube::{cube_geometry, CubeVertex, HALF_EXTENT, INDEX_COUNT};
 use crate::hud::{build_fps_vertices, UiVertex};
 use crate::math::{Mat4, Vec3};
 use crate::particle_renderer::ParticleGpuRenderer;
+use crate::particle_view::ParticleDisplayMode;
 use crate::particles::ParticleRenderSource;
 use crate::scene::{RenderBox, Scene};
 use bytemuck::{Pod, Zeroable};
@@ -566,19 +567,27 @@ impl Renderer {
 
     /// Draws the particle demo: particle materials, GPU-culled LOD instances, shadows, dust,
     /// the static boxes and the HUD. Physics data is only read, never stepped or modified.
+    ///
+    /// `overlay_vertices` are additional screen-space triangles (the material editor panel)
+    /// appended after the FPS readout in the same depth-less, blending-free HUD pass. They
+    /// must already be in NDC with linear colors. `display_mode` selects which particle
+    /// representation the particle renderer draws (hybrid soil, physical spheres, or both).
+    #[allow(clippy::too_many_arguments)]
     pub fn render_particles(
         &mut self,
         source: ParticleRenderSource<'_>,
         boxes: &[RenderBox],
         fps: Option<u32>,
         scale_factor: f64,
+        overlay_vertices: &[UiVertex],
+        display_mode: ParticleDisplayMode,
     ) -> Result<(), wgpu::SurfaceError> {
         let frame = self.surface.get_current_texture()?;
         let output_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let ui_vertices = build_fps_vertices(
+        let mut ui_vertices = build_fps_vertices(
             fps,
             self.config.width,
             self.config.height,
@@ -586,6 +595,7 @@ impl Renderer {
             self.fps_text_linear,
             self.fps_shadow_linear,
         );
+        ui_vertices.extend_from_slice(overlay_vertices);
         let ui_vertex_count = ui_vertices.len();
         if ui_vertex_count > 0 {
             self.ensure_ui_vertex_capacity(ui_vertex_count);
@@ -614,6 +624,7 @@ impl Renderer {
             self.config.height,
             self.config.width as f32 / self.config.height as f32,
             self.clear_color,
+            display_mode,
         );
 
         if ui_vertex_count > 0 {

@@ -1,6 +1,8 @@
 //! Window lifecycle, input handling, fixed physics stepping and FPS measurement.
 
+use crate::editor::EditorState;
 use crate::hud::FpsCounter;
+use crate::particle_view::ParticleDisplayMode;
 use crate::particles::ParticleDemo;
 use crate::physics::{FixedTimestep, DEFAULT_FIXED_DT, DEFAULT_MAX_FRAME_DELTA_SECONDS};
 use crate::renderer::Renderer;
@@ -14,10 +16,10 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 pub type AppError = Box<dyn Error + Send + Sync + 'static>;
@@ -49,6 +51,9 @@ pub struct SimpApp {
     physics_clock: FixedTimestep,
     particle_clock: FixedTimestep,
     fps_counter: FpsCounter,
+    editor: EditorState,
+    cursor: Option<PhysicalPosition<f64>>,
+    modifiers: ModifiersState,
     occluded: bool,
     fatal_error: Option<AppError>,
 }
@@ -97,9 +102,15 @@ impl SimpApp {
         let size = window.inner_size();
         match Renderer::new(window.clone(), size.width, size.height) {
             Ok(mut renderer) => {
-                let particles = ParticleDemo::gpu(renderer.device(), renderer.queue());
+                let config = self.editor.config();
+                debug_assert!(config.is_valid());
+                let particles = ParticleDemo::gpu(renderer.device(), renderer.queue(), config);
                 let particle_count = particles.particle_count();
                 renderer.reset_particle_effects();
+                self.editor.note_scene_built();
+                self.editor.set_cpu_active(false);
+                // Every launch starts in the shared contract's default hybrid display mode.
+                self.editor.set_display_mode(ParticleDisplayMode::default());
                 self.window = Some(window.clone());
                 self.renderer = Some(renderer);
                 self.particles = Some(particles);
@@ -162,6 +173,8 @@ impl SimpApp {
         let render_result = match self.mode {
             DemoMode::Rigid => renderer.render(&self.scene, fps, scale_factor),
             DemoMode::ParticlesCpu | DemoMode::ParticlesGpu => {
+                let display_mode = self.editor.display_mode();
+                let overlay = self.editor.vertices(size.width, size.height, scale_factor);
                 let demo = self
                     .particles
                     .as_ref()
@@ -171,6 +184,8 @@ impl SimpApp {
                     demo.render_boxes(),
                     fps,
                     scale_factor,
+                    &overlay,
+                    display_mode,
                 )
             }
         };
@@ -200,35 +215,62 @@ impl SimpApp {
     }
 
     fn switch_mode(&mut self, mode: DemoMode) {
-        let Some(renderer) = self.renderer.as_mut() else {
+        if self.renderer.is_none() {
             return;
-        };
+        }
         match mode {
             DemoMode::Rigid => {
                 eprintln!("SIMP Engine | mode: rigid bodies (CPU) | 3 cubes");
+                self.editor.set_cpu_active(false);
+                self.mode = mode;
             }
-            DemoMode::ParticlesCpu => {
-                let particles = ParticleDemo::cpu();
-                self.particle_clock = Self::new_particle_clock();
-                eprintln!(
-                    "SIMP Engine | mode: particles (CPU) | {} particles",
-                    particles.particle_count()
-                );
-                self.particles = Some(particles);
-                renderer.reset_particle_effects();
-            }
-            DemoMode::ParticlesGpu => {
-                let particles = ParticleDemo::gpu(renderer.device(), renderer.queue());
-                self.particle_clock = Self::new_particle_clock();
-                eprintln!(
-                    "SIMP Engine | mode: particles (GPU) | {} particles",
-                    particles.particle_count()
-                );
-                self.particles = Some(particles);
-                renderer.reset_particle_effects();
+            DemoMode::ParticlesCpu | DemoMode::ParticlesGpu => {
+                self.rebuild_particle_scene(mode);
             }
         }
+    }
+
+    /// Builds a fresh particle scene from the editor's staged configuration.
+    ///
+    /// The particle fixed-timestep clock and the renderer-owned dust/surface history are
+    /// reset together with the world, so the clod falls again from its configured height.
+    /// The live display mode is kept because the editor stores it separately.
+    fn rebuild_particle_scene(&mut self, mode: DemoMode) -> bool {
+        let config = self.editor.config();
+        debug_assert!(config.is_valid());
+        let particles = match mode {
+            DemoMode::ParticlesCpu => ParticleDemo::cpu(config),
+            DemoMode::ParticlesGpu => {
+                let Some(renderer) = self.renderer.as_mut() else {
+                    return false;
+                };
+                ParticleDemo::gpu(renderer.device(), renderer.queue(), config)
+            }
+            DemoMode::Rigid => return false,
+        };
+        let particle_count = particles.particle_count();
+        debug_assert_eq!(particle_count, self.editor.particle_count());
+        self.particles = Some(particles);
+        self.particle_clock = Self::new_particle_clock();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.reset_particle_effects();
+        }
+        self.editor.note_scene_built();
+        self.editor.set_cpu_active(mode == DemoMode::ParticlesCpu);
+        debug_assert_eq!(self.editor.cpu_active(), mode == DemoMode::ParticlesCpu);
         self.mode = mode;
+        let backend = if mode == DemoMode::ParticlesCpu {
+            "CPU"
+        } else {
+            "GPU"
+        };
+        eprintln!(
+            "SIMP Engine | mode: particles ({backend}) | {particle_count} particles | preset {} | drop {:.2} m | density {:.0} kg/m3",
+            self.editor.preset().name(),
+            self.editor.drop_height(),
+            config.material.density
+        );
+        true
     }
 }
 
@@ -277,7 +319,70 @@ impl ApplicationHandler for SimpApp {
                 };
                 if let Some(mode) = selected_mode {
                     self.switch_mode(mode);
+                } else if matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyR))
+                    && matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu)
+                {
+                    // R restarts the active particle backend with the staged settings.
+                    // The display mode stays live and is never reset by a restart.
+                    self.rebuild_particle_scene(self.mode);
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some(position);
+                if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) {
+                    if let Some(window) = &self.window {
+                        self.editor
+                            .pointer_moved(position.x, position.y, window.scale_factor());
+                    }
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.editor.pointer_left();
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) {
+                    if let (Some(position), Some(window)) = (self.cursor, &self.window) {
+                        let size = window.inner_size();
+                        let outcome = self.editor.click(
+                            position.x,
+                            position.y,
+                            size.width,
+                            size.height,
+                            window.scale_factor(),
+                            self.modifiers.shift_key(),
+                        );
+                        if outcome.restart_requested {
+                            self.rebuild_particle_scene(self.mode);
+                        }
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) {
+                    if let (Some(position), Some(window)) = (self.cursor, &self.window) {
+                        let lines = match delta {
+                            MouseScrollDelta::LineDelta(_, lines) => lines,
+                            MouseScrollDelta::PixelDelta(delta) => delta.y as f32 / 24.0,
+                        };
+                        let size = window.inner_size();
+                        self.editor.scroll_panel(
+                            position.x,
+                            position.y,
+                            lines,
+                            size.width,
+                            size.height,
+                            window.scale_factor(),
+                        );
+                    }
+                }
+            }
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
             }
             WindowEvent::Resized(size) => {
                 if let (Some(renderer), Some(window)) = (&mut self.renderer, &self.window) {

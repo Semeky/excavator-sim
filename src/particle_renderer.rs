@@ -7,10 +7,12 @@
 
 use crate::cube::{CubeVertex, INDEX_COUNT};
 use crate::math::{Mat4, Vec3};
+use crate::particle_view::ParticleDisplayMode;
 use crate::particle_visuals::{
     appearance_for_particle, particle_materials_gpu, ParticleAppearance, ParticleLodSettings,
-    ParticleMaterialGpu, DEFAULT_PARTICLE_LOD, DUST_CAPACITY, MAX_DUST_EMISSIONS_PER_FRAME,
-    PARTICLE_BUCKET_COUNT, PARTICLE_LOD_COUNT, PARTICLE_MATERIAL_COUNT, PARTICLE_MESH_FAMILY_COUNT,
+    ParticleMaterialGpu, CRUMB_CAPACITY, DEFAULT_PARTICLE_LOD, DUST_CAPACITY,
+    MAX_CRUMB_EMISSIONS_PER_FRAME, MAX_DUST_EMISSIONS_PER_FRAME, PARTICLE_BUCKET_COUNT,
+    PARTICLE_LOD_COUNT, PARTICLE_MATERIAL_COUNT, PARTICLE_MESH_FAMILY_COUNT,
 };
 use crate::particles::ParticleRenderSource;
 use crate::renderer::{box_instances, InstanceRaw, CUBE_VERTEX_ATTRIBUTES, INSTANCE_ATTRIBUTES};
@@ -71,6 +73,38 @@ fn soil_surface_ready(effect_time: f32) -> bool {
     effect_time >= SOIL_SURFACE_SETTLE_SECONDS
 }
 
+/// GPU hybrid soil classification (see `hybrid_compute.wgsl`).
+///
+/// The neighbourhood radii are expressed in the nominal grain radius of the demo world. The
+/// classifier itself only reads actual DEM positions and radii from the particle buffer; it
+/// always runs on the current frame, so dense clods and sparse billboards are correct from
+/// the very first rendered frame (in flight, long before the optional soil skin appears).
+const HYBRID_INITIAL_CAPACITY: usize = 4_096;
+const HYBRID_NOMINAL_RADIUS: f32 = 0.065;
+/// Neighbours inside this radius contribute to the local density count (about 2.6 radii,
+/// which covers the 12 nearest grains of a close-packed soil cluster).
+const HYBRID_DENSITY_RADIUS: f32 = HYBRID_NOMINAL_RADIUS * 2.6;
+/// Dense grains claim the nearest seed grain within this radius (also the hash cell size).
+const HYBRID_CLAIM_RADIUS: f32 = HYBRID_NOMINAL_RADIUS * 5.5;
+/// Fraction of grains that are clod-centre candidates.
+const HYBRID_SEED_FRACTION: f32 = 0.065;
+/// A grain is "dense" when it has at least this many neighbours inside the density radius.
+const HYBRID_MIN_DENSE_NEIGHBORS: u32 = 3;
+/// Extra clod semi-axis in grain radii; overlapping fitted clods read as one bulky mass.
+const HYBRID_CLOD_PADDING: f32 = 0.80;
+const HYBRID_SEED_SALT: u32 = 0x68bc_21eb;
+const HYBRID_WORKGROUP_SIZE: u32 = 64;
+/// Impact-debris tuning (renderer-owned crumbs, see `emit_crumbs`/`integrate_crumbs`).
+const CRUMB_IMPACT_THRESHOLD: f32 = 0.8;
+const CRUMB_EMISSION_GAIN: f32 = 0.02;
+const CRUMB_GRAVITY: f32 = 7.5;
+const CRUMB_DRAG: f32 = 0.9;
+const CRUMB_RESTITUTION: f32 = 0.32;
+const CRUMB_FLOOR_FRICTION: f32 = 0.28;
+const CRUMB_VERTEX_COUNT: u32 = 24;
+/// Non-indexed billboard quad: two triangles, six vertices generated in the vertex shader.
+const BILLBOARD_VERTEX_COUNT: u32 = 6;
+
 /// One LOD level is a pair of smooth-sphere segments; level 0 is the full mesh.
 const SPHERE_LOD_SEGMENTS: [(u32, u32); PARTICLE_LOD_COUNT] = [(20, 10), (12, 6), (8, 4)];
 
@@ -102,6 +136,64 @@ struct SoilSurfaceParams {
     surface: [f32; 4],
 }
 
+/// Hybrid classification and debris parameters shared with `hybrid_compute.wgsl` (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct HybridParamsGpu {
+    /// x = claim radius (m, hash cell size), y = 1 / claim radius, z = density radius (m),
+    /// w = seed fraction.
+    grid: [f32; 4],
+    /// x = minimum dense neighbours, y = clod padding in grain radii, z/w reserved.
+    clods: [f32; 4],
+    /// x = hash table size, y = hash mask, z = seed salt, w reserved.
+    hash: [u32; 4],
+    /// x = crumb capacity, y = maximum emissions per frame, z = impact threshold,
+    /// w = emission probability gain.
+    crumbs: [f32; 4],
+    /// x = gravity, y = drag, z = floor restitution, w = floor friction.
+    crumb_dynamics: [f32; 4],
+}
+
+/// Per-grain classification result written by `classify_particles` (24 bytes).
+///
+/// Fields are read by the GPU tests; the render path only ever touches this buffer on the
+/// GPU, never through a CPU readback.
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct HybridNodeGpu {
+    cluster: u32,
+    density: u32,
+    flags: u32,
+    seed: u32,
+    material: u32,
+    reserved: u32,
+}
+
+/// One fitted clod ellipsoid per dense seed grain (80 bytes), also checked by GPU tests.
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct ClodInstanceGpu {
+    center: [f32; 4],
+    axis_x: [f32; 4],
+    axis_y: [f32; 4],
+    axis_z: [f32; 4],
+    identity: [u32; 4],
+}
+
+/// One renderer-owned impact crumb (80 bytes), also checked by GPU tests.
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct CrumbGpu {
+    position_and_size: [f32; 4],
+    velocity_and_life: [f32; 4],
+    orientation: [f32; 4],
+    angular_and_seed: [f32; 4],
+    age_and_material: [f32; 4],
+}
+
 const _: () = {
     assert!(size_of::<ParticleFrameUniform>() == 592);
     assert!(size_of::<ParticleMaterialGpu>() == 80);
@@ -112,6 +204,13 @@ const _: () = {
     assert!(std::mem::size_of::<DrawIndexedIndirectArgs>() == 20);
     assert!(std::mem::size_of::<DustParticleGpu>() == 64);
     assert!(std::mem::size_of::<SoilSurfaceParams>() == 32);
+    assert!(std::mem::size_of::<HybridParamsGpu>() == 80);
+    assert!(std::mem::size_of::<HybridNodeGpu>() == 24);
+    assert!(std::mem::size_of::<ClodInstanceGpu>() == 80);
+    assert!(std::mem::size_of::<CrumbGpu>() == 80);
+    assert!(std::mem::offset_of!(HybridParamsGpu, hash) == 32);
+    assert!(std::mem::offset_of!(HybridParamsGpu, crumbs) == 48);
+    assert!(std::mem::offset_of!(HybridParamsGpu, crumb_dynamics) == 64);
 };
 
 /// Four `vec4<f32>` values matching `DustParticle` in `dust.wgsl` (64 bytes).
@@ -150,16 +249,36 @@ pub struct ParticleGpuRenderer {
     scene_depth_bind_group_layout: wgpu::BindGroupLayout,
     soil_surface_compute_bind_group_layout: wgpu::BindGroupLayout,
     soil_surface_draw_bind_group: wgpu::BindGroup,
+    hybrid_params_buffer: wgpu::Buffer,
+    hybrid_params_bind_group: wgpu::BindGroup,
+    hybrid_storage_layout: wgpu::BindGroupLayout,
+    hybrid_aux_layout: wgpu::BindGroupLayout,
+    hybrid_crumb_layout: wgpu::BindGroupLayout,
+    clod_render_layout: wgpu::BindGroupLayout,
+    billboard_render_layout: wgpu::BindGroupLayout,
+    crumb_render_layout: wgpu::BindGroupLayout,
 
     particle_pipeline: wgpu::RenderPipeline,
     ground_pipeline: wgpu::RenderPipeline,
     soil_surface_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     dust_pipeline: wgpu::RenderPipeline,
+    clod_pipeline: wgpu::RenderPipeline,
+    clod_shadow_pipeline: wgpu::RenderPipeline,
+    billboard_pipeline: wgpu::RenderPipeline,
+    billboard_shadow_pipeline: wgpu::RenderPipeline,
+    crumb_pipeline: wgpu::RenderPipeline,
     cull_pipeline: wgpu::ComputePipeline,
     dust_emit_pipeline: wgpu::ComputePipeline,
     dust_integrate_pipeline: wgpu::ComputePipeline,
     soil_surface_splat_pipeline: wgpu::ComputePipeline,
+    hybrid_hash_pipeline: wgpu::ComputePipeline,
+    hybrid_classify_pipeline: wgpu::ComputePipeline,
+    hybrid_fit_pipeline: wgpu::ComputePipeline,
+    hybrid_compact_pipeline: wgpu::ComputePipeline,
+    billboard_cull_pipeline: wgpu::ComputePipeline,
+    crumb_emit_pipeline: wgpu::ComputePipeline,
+    crumb_integrate_pipeline: wgpu::ComputePipeline,
     soil_surface_params_buffer: wgpu::Buffer,
     soil_surface_params_bind_group: wgpu::BindGroup,
 
@@ -188,6 +307,17 @@ pub struct ParticleGpuRenderer {
     dust_state_buffer: wgpu::Buffer,
     soil_surface_heights_buffer: wgpu::Buffer,
     soil_surface_density_buffer: wgpu::Buffer,
+    hybrid_hash_buffer: wgpu::Buffer,
+    hybrid_nodes_buffer: wgpu::Buffer,
+    clod_instances_buffer: wgpu::Buffer,
+    clod_list_buffer: wgpu::Buffer,
+    clod_indirect_buffer: wgpu::Buffer,
+    billboard_list_buffer: wgpu::Buffer,
+    billboard_indirect_buffer: wgpu::Buffer,
+    crumb_state_buffer: wgpu::Buffer,
+    crumb_particles_buffer: wgpu::Buffer,
+    hybrid_capacity: usize,
+    hybrid_hash_table_size: usize,
     last_particle_count: Option<usize>,
     pending_reset: bool,
     frame_counter: u32,
@@ -238,6 +368,22 @@ impl ParticleGpuRenderer {
                     include_str!("shaders/soil_surface_compute.wgsl").into(),
                 ),
             });
+        let hybrid_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Hybrid soil classification and crumb compute shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hybrid_compute.wgsl").into()),
+        });
+        let hybrid_clod_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Hybrid volumetric soil clod shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hybrid_clod.wgsl").into()),
+        });
+        let hybrid_billboard_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Hybrid sparse grain billboard shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hybrid_billboard.wgsl").into()),
+        });
+        let hybrid_crumb_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Hybrid impact crumb shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hybrid_crumbs.wgsl").into()),
+        });
 
         let frame_layout = bind_group_layout(
             &device,
@@ -325,6 +471,79 @@ impl ParticleGpuRenderer {
                 storage_entry(1, wgpu::ShaderStages::VERTEX, true),
             ],
         );
+        // Hybrid compute layouts. Every entry point uses at most five storage buffers,
+        // which fits the device limits requested by the DEM compute path.
+        let hybrid_uniform_layout = bind_group_layout(
+            &device,
+            "Hybrid compute uniform layout",
+            &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of::<ParticleFrameUniform>() as u64,
+                ),
+                uniform_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of::<HybridParamsGpu>() as u64,
+                ),
+            ],
+        );
+        // Hybrid compute storage is split across three groups: the device requests the
+        // downlevel limits (four bind groups, five storage bindings per layout and stage).
+        // Every hybrid entry point statically uses at most five storage buffers.
+        let hybrid_storage_layout = bind_group_layout(
+            &device,
+            "Hybrid classification, compaction and crumb storage layout",
+            &[
+                storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        );
+        let hybrid_aux_layout = bind_group_layout(
+            &device,
+            "Hybrid draw-counter storage layout",
+            &[
+                storage_entry(0, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        );
+        let hybrid_crumb_layout = bind_group_layout(
+            &device,
+            "Hybrid crumb simulation storage layout",
+            &[
+                storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        );
+        let clod_render_layout = bind_group_layout(
+            &device,
+            "Hybrid clod draw storage layout",
+            &[
+                storage_entry(0, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(1, wgpu::ShaderStages::VERTEX, true),
+            ],
+        );
+        let billboard_render_layout = bind_group_layout(
+            &device,
+            "Hybrid billboard draw storage layout",
+            &[
+                storage_entry(0, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(1, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(2, wgpu::ShaderStages::VERTEX, true),
+            ],
+        );
+        let crumb_render_layout = bind_group_layout(
+            &device,
+            "Hybrid crumb draw storage layout",
+            &[storage_entry(0, wgpu::ShaderStages::VERTEX, true)],
+        );
 
         let particle_pipeline_layout = pipeline_layout(
             &device,
@@ -373,6 +592,41 @@ impl ParticleGpuRenderer {
                 &soil_surface_params_layout,
                 &soil_surface_compute_storage_layout,
             ],
+        );
+        let hybrid_compute_pipeline_layout = pipeline_layout(
+            &device,
+            "Hybrid compute pipeline layout",
+            &[
+                &hybrid_uniform_layout,
+                &hybrid_storage_layout,
+                &hybrid_aux_layout,
+                &hybrid_crumb_layout,
+            ],
+        );
+        let clod_pipeline_layout = pipeline_layout(
+            &device,
+            "Hybrid clod PBR pipeline layout",
+            &[&frame_layout, &clod_render_layout, &shadow_layout],
+        );
+        let clod_shadow_pipeline_layout = pipeline_layout(
+            &device,
+            "Hybrid clod shadow pipeline layout",
+            &[&frame_layout, &clod_render_layout],
+        );
+        let billboard_pipeline_layout = pipeline_layout(
+            &device,
+            "Hybrid billboard PBR pipeline layout",
+            &[&frame_layout, &billboard_render_layout, &shadow_layout],
+        );
+        let billboard_shadow_pipeline_layout = pipeline_layout(
+            &device,
+            "Hybrid billboard shadow pipeline layout",
+            &[&frame_layout, &billboard_render_layout],
+        );
+        let crumb_pipeline_layout = pipeline_layout(
+            &device,
+            "Hybrid crumb PBR pipeline layout",
+            &[&frame_layout, &crumb_render_layout, &shadow_layout],
         );
 
         let opaque_target = [Some(wgpu::ColorTargetState {
@@ -523,6 +777,179 @@ impl ParticleGpuRenderer {
             &cull_shader,
             "cull_particles",
         );
+        let clod_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Hybrid volumetric soil clod pipeline"),
+            layout: Some(&clod_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &hybrid_clod_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[mesh_vertex_layout()],
+            },
+            primitive: primitive_state(Some(wgpu::Face::Back)),
+            depth_stencil: Some(depth_stencil_state(
+                true,
+                wgpu::CompareFunction::Less,
+                wgpu::DepthBiasState::default(),
+            )),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &hybrid_clod_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &opaque_target,
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let clod_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Hybrid soil clod shadow-map pipeline"),
+            layout: Some(&clod_shadow_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &hybrid_clod_shader,
+                entry_point: Some("vs_shadow"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[mesh_vertex_layout()],
+            },
+            primitive: primitive_state(Some(wgpu::Face::Back)),
+            depth_stencil: Some(depth_stencil_state(
+                true,
+                wgpu::CompareFunction::Less,
+                wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            )),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview: None,
+            cache: None,
+        });
+        let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Hybrid sparse grain billboard pipeline"),
+            layout: Some(&billboard_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &hybrid_billboard_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: primitive_state(None),
+            depth_stencil: Some(depth_stencil_state(
+                true,
+                wgpu::CompareFunction::Less,
+                wgpu::DepthBiasState::default(),
+            )),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &hybrid_billboard_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &opaque_target,
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let billboard_shadow_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Hybrid sparse grain billboard shadow-map pipeline"),
+                layout: Some(&billboard_shadow_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &hybrid_billboard_shader,
+                    entry_point: Some("vs_shadow"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: primitive_state(None),
+                depth_stencil: Some(depth_stencil_state(
+                    true,
+                    wgpu::CompareFunction::Less,
+                    wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.5,
+                        clamp: 0.0,
+                    },
+                )),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: None,
+                multiview: None,
+                cache: None,
+            });
+        let crumb_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Hybrid impact crumb pipeline"),
+            layout: Some(&crumb_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &hybrid_crumb_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: primitive_state(None),
+            depth_stencil: Some(depth_stencil_state(
+                true,
+                wgpu::CompareFunction::Less,
+                wgpu::DepthBiasState::default(),
+            )),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &hybrid_crumb_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &opaque_target,
+            }),
+            multiview: None,
+            cache: None,
+        });
+        let hybrid_hash_pipeline = compute_pipeline(
+            &device,
+            "Hybrid spatial hash build pipeline",
+            &hybrid_compute_pipeline_layout,
+            &hybrid_compute_shader,
+            "build_hash",
+        );
+        let hybrid_classify_pipeline = compute_pipeline(
+            &device,
+            "Hybrid density classification pipeline",
+            &hybrid_compute_pipeline_layout,
+            &hybrid_compute_shader,
+            "classify_particles",
+        );
+        let hybrid_fit_pipeline = compute_pipeline(
+            &device,
+            "Hybrid clod fitting pipeline",
+            &hybrid_compute_pipeline_layout,
+            &hybrid_compute_shader,
+            "fit_clods",
+        );
+        let hybrid_compact_pipeline = compute_pipeline(
+            &device,
+            "Hybrid clod compaction pipeline",
+            &hybrid_compute_pipeline_layout,
+            &hybrid_compute_shader,
+            "compact_clods",
+        );
+        let billboard_cull_pipeline = compute_pipeline(
+            &device,
+            "Hybrid billboard culling pipeline",
+            &hybrid_compute_pipeline_layout,
+            &hybrid_compute_shader,
+            "cull_billboards",
+        );
+        let crumb_emit_pipeline = compute_pipeline(
+            &device,
+            "Hybrid crumb emission pipeline",
+            &hybrid_compute_pipeline_layout,
+            &hybrid_compute_shader,
+            "emit_crumbs",
+        );
+        let crumb_integrate_pipeline = compute_pipeline(
+            &device,
+            "Hybrid crumb integration pipeline",
+            &hybrid_compute_pipeline_layout,
+            &hybrid_compute_shader,
+            "integrate_crumbs",
+        );
         let dust_emit_pipeline = compute_pipeline(
             &device,
             "Dust emission compute pipeline",
@@ -608,7 +1035,8 @@ impl ParticleGpuRenderer {
             contents: bytemuck::cast_slice(&indirect_template),
             usage: wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST,
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         });
 
         let bucket_instances_buffer = create_dynamic_buffer(
@@ -747,6 +1175,109 @@ impl ParticleGpuRenderer {
             ],
         });
 
+        let hybrid_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Hybrid soil classification params"),
+            contents: bytemuck::bytes_of(&HybridParamsGpu::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let hybrid_params_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hybrid compute uniform bind group"),
+            layout: &hybrid_uniform_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: hybrid_params_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let hybrid_capacity = HYBRID_INITIAL_CAPACITY;
+        let hybrid_hash_table_size = (hybrid_capacity * 4).next_power_of_two().max(64);
+        let hybrid_hash_buffer = create_zero_buffer(
+            &device,
+            "Hybrid soil spatial hash heads and links",
+            (hybrid_hash_table_size + hybrid_capacity) * size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let hybrid_nodes_buffer = create_zero_buffer(
+            &device,
+            "Hybrid soil classification nodes",
+            hybrid_capacity * size_of::<HybridNodeGpu>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let clod_instances_buffer = create_zero_buffer(
+            &device,
+            "Hybrid soil clod instances",
+            hybrid_capacity * size_of::<ClodInstanceGpu>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let clod_list_buffer = create_dynamic_buffer(
+            &device,
+            "Hybrid clod instance list",
+            hybrid_capacity,
+            size_of::<u32>() as u64,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let billboard_list_buffer = create_dynamic_buffer(
+            &device,
+            "Hybrid billboard instance list",
+            hybrid_capacity,
+            size_of::<u32>() as u64,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let clod_indirect_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Hybrid clod indirect draw counter"),
+            contents: bytemuck::bytes_of(&indirect_template[0]),
+            usage: wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let billboard_indirect_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Hybrid billboard indirect draw counter"),
+                contents: bytemuck::bytes_of(&DrawIndexedIndirectArgs {
+                    index_count: BILLBOARD_VERTEX_COUNT,
+                    instance_count: 0,
+                    first_index: 0,
+                    base_vertex: 0,
+                    first_instance: 0,
+                }),
+                usage: wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            });
+        let crumb_state_buffer = create_zero_buffer(
+            &device,
+            "Hybrid impact crumb emission state",
+            size_of::<[u32; 2]>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let crumb_particles_buffer = create_zero_buffer(
+            &device,
+            "Hybrid impact crumb pool",
+            CRUMB_CAPACITY * size_of::<CrumbGpu>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+
         Self {
             device,
             queue,
@@ -762,15 +1293,35 @@ impl ParticleGpuRenderer {
             scene_depth_bind_group_layout: scene_depth_layout,
             soil_surface_compute_bind_group_layout: soil_surface_compute_storage_layout,
             soil_surface_draw_bind_group,
+            hybrid_params_buffer,
+            hybrid_params_bind_group,
+            hybrid_storage_layout,
+            hybrid_aux_layout,
+            hybrid_crumb_layout,
+            clod_render_layout,
+            billboard_render_layout,
+            crumb_render_layout,
             particle_pipeline,
             ground_pipeline,
             soil_surface_pipeline,
             shadow_pipeline,
             dust_pipeline,
+            clod_pipeline,
+            clod_shadow_pipeline,
+            billboard_pipeline,
+            billboard_shadow_pipeline,
+            crumb_pipeline,
             cull_pipeline,
             dust_emit_pipeline,
             dust_integrate_pipeline,
             soil_surface_splat_pipeline,
+            hybrid_hash_pipeline,
+            hybrid_classify_pipeline,
+            hybrid_fit_pipeline,
+            hybrid_compact_pipeline,
+            billboard_cull_pipeline,
+            crumb_emit_pipeline,
+            crumb_integrate_pipeline,
             soil_surface_params_buffer,
             soil_surface_params_bind_group,
             cube_vertex_buffer,
@@ -795,6 +1346,17 @@ impl ParticleGpuRenderer {
             dust_state_buffer,
             soil_surface_heights_buffer,
             soil_surface_density_buffer,
+            hybrid_hash_buffer,
+            hybrid_nodes_buffer,
+            clod_instances_buffer,
+            clod_list_buffer,
+            clod_indirect_buffer,
+            billboard_list_buffer,
+            billboard_indirect_buffer,
+            crumb_state_buffer,
+            crumb_particles_buffer,
+            hybrid_capacity,
+            hybrid_hash_table_size,
             last_particle_count: None,
             pending_reset: true,
             frame_counter: 0,
@@ -827,7 +1389,10 @@ impl ParticleGpuRenderer {
         height: u32,
         aspect_ratio: f32,
         clear_color: wgpu::Color,
+        display_mode: ParticleDisplayMode,
     ) {
+        let hybrid_enabled = display_mode.shows_hybrid();
+        let spheres_enabled = display_mode.shows_spheres();
         let (particle_buffer, particle_count) = match source {
             ParticleRenderSource::Cpu(particles) => {
                 if !particles.is_empty() {
@@ -847,6 +1412,7 @@ impl ParticleGpuRenderer {
             self.ensure_appearance_capacity(particle_count);
             self.ensure_bucket_instance_capacity(particle_count);
             self.ensure_previous_velocity_capacity(particle_count);
+            self.ensure_hybrid_capacity(particle_count);
         }
         if self.last_particle_count != Some(particle_count) {
             self.last_particle_count = Some(particle_count);
@@ -907,6 +1473,31 @@ impl ParticleGpuRenderer {
             &self.bucket_indirect_buffer,
             0,
             bytemuck::cast_slice(&self.indirect_template),
+        );
+        // Hybrid draw counters: zero instances until the classification computes fill them.
+        self.queue.write_buffer(
+            &self.clod_indirect_buffer,
+            0,
+            bytemuck::bytes_of(&self.indirect_template[0]),
+        );
+        let billboard_indirect_template = DrawIndexedIndirectArgs {
+            // Used through non-indexed `draw_indirect`, whose first word is vertex_count.
+            index_count: BILLBOARD_VERTEX_COUNT,
+            instance_count: 0,
+            first_index: 0,
+            base_vertex: 0,
+            first_instance: 0,
+        };
+        self.queue.write_buffer(
+            &self.billboard_indirect_buffer,
+            0,
+            bytemuck::bytes_of(&billboard_indirect_template),
+        );
+        let hybrid_params = self.hybrid_params();
+        self.queue.write_buffer(
+            &self.hybrid_params_buffer,
+            0,
+            bytemuck::bytes_of(&hybrid_params),
         );
 
         let instances = box_instances(boxes);
@@ -1023,20 +1614,136 @@ impl ParticleGpuRenderer {
                 resource: wgpu::BindingResource::TextureView(depth_copy_view),
             }],
         });
+        let hybrid_storage_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hybrid compute storage bind group"),
+            layout: &self.hybrid_storage_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: particle_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.hybrid_hash_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.hybrid_nodes_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.appearance_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.clod_instances_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let hybrid_aux_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hybrid compute draw-counter bind group"),
+            layout: &self.hybrid_aux_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.clod_list_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.clod_indirect_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.billboard_list_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.billboard_indirect_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let hybrid_crumb_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hybrid compute crumb bind group"),
+            layout: &self.hybrid_crumb_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.previous_velocity_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.crumb_state_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.crumb_particles_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let clod_render_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hybrid clod draw bind group"),
+            layout: &self.clod_render_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.clod_instances_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.clod_list_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        let billboard_render_bind_group =
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Hybrid billboard draw bind group"),
+                layout: &self.billboard_render_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.billboard_list_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: particle_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.appearance_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+        let crumb_render_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hybrid crumb draw bind group"),
+            layout: &self.crumb_render_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.crumb_particles_buffer.as_entire_binding(),
+            }],
+        });
 
         if resetting {
             encoder.clear_buffer(&self.dust_state_buffer, 0, None);
             encoder.clear_buffer(&self.dust_particles_buffer, 0, None);
             encoder.clear_buffer(&self.previous_velocity_buffer, 0, None);
+            encoder.clear_buffer(&self.crumb_state_buffer, 0, None);
+            encoder.clear_buffer(&self.crumb_particles_buffer, 0, None);
         }
         // The ring cursor survives between frames; only the per-frame emission budget resets.
         encoder.clear_buffer(&self.dust_state_buffer, 0, Some(size_of::<u32>() as u64));
+        encoder.clear_buffer(&self.crumb_state_buffer, 0, Some(size_of::<u32>() as u64));
+        // Hybrid hash heads are rebuilt from scratch every frame from live DEM positions.
+        encoder.clear_buffer(
+            &self.hybrid_hash_buffer,
+            0,
+            Some((self.hybrid_hash_table_size * size_of::<u32>()) as u64),
+        );
         encoder.clear_buffer(&self.soil_surface_heights_buffer, 0, None);
         encoder.clear_buffer(&self.soil_surface_density_buffer, 0, None);
 
         if particle_count > 0 {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Particle dust and LOD compute pass"),
+                label: Some("Particle dust, hybrid soil and LOD compute pass"),
                 timestamp_writes: None,
             });
             if delta_seconds > 0.0 {
@@ -1048,16 +1755,75 @@ impl ParticleGpuRenderer {
                     1,
                     1,
                 );
+                if hybrid_enabled {
+                    compute.set_pipeline(&self.crumb_integrate_pipeline);
+                    compute.set_bind_group(0, &self.hybrid_params_bind_group, &[]);
+                    compute.set_bind_group(1, &hybrid_storage_bind_group, &[]);
+                    compute.set_bind_group(2, &hybrid_aux_bind_group, &[]);
+                    compute.set_bind_group(3, &hybrid_crumb_bind_group, &[]);
+                    compute.dispatch_workgroups(
+                        (CRUMB_CAPACITY as u32).div_ceil(HYBRID_WORKGROUP_SIZE),
+                        1,
+                        1,
+                    );
+                }
             }
             let particle_workgroups = (particle_count as u32).div_ceil(CULL_WORKGROUP_SIZE);
+            if hybrid_enabled {
+                // 1. Rebuild the spatial hash from current DEM positions.
+                compute.set_pipeline(&self.hybrid_hash_pipeline);
+                compute.set_bind_group(0, &self.hybrid_params_bind_group, &[]);
+                compute.set_bind_group(1, &hybrid_storage_bind_group, &[]);
+                compute.set_bind_group(2, &hybrid_aux_bind_group, &[]);
+                compute.set_bind_group(3, &hybrid_crumb_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+                // 2. Reclassify density: dense clod members vs sparse billboards.
+                compute.set_pipeline(&self.hybrid_classify_pipeline);
+                compute.set_bind_group(0, &self.hybrid_params_bind_group, &[]);
+                compute.set_bind_group(1, &hybrid_storage_bind_group, &[]);
+                compute.set_bind_group(2, &hybrid_aux_bind_group, &[]);
+                compute.set_bind_group(3, &hybrid_crumb_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+                // 3. Fit one ellipsoid per dense seed grain.
+                compute.set_pipeline(&self.hybrid_fit_pipeline);
+                compute.set_bind_group(0, &self.hybrid_params_bind_group, &[]);
+                compute.set_bind_group(1, &hybrid_storage_bind_group, &[]);
+                compute.set_bind_group(2, &hybrid_aux_bind_group, &[]);
+                compute.set_bind_group(3, &hybrid_crumb_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+                // 4. Compact active clods into the indirect draw counter.
+                compute.set_pipeline(&self.hybrid_compact_pipeline);
+                compute.set_bind_group(0, &self.hybrid_params_bind_group, &[]);
+                compute.set_bind_group(1, &hybrid_storage_bind_group, &[]);
+                compute.set_bind_group(2, &hybrid_aux_bind_group, &[]);
+                compute.set_bind_group(3, &hybrid_crumb_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+                // 5. Compact the remaining sparse grains into the billboard counter.
+                compute.set_pipeline(&self.billboard_cull_pipeline);
+                compute.set_bind_group(0, &self.hybrid_params_bind_group, &[]);
+                compute.set_bind_group(1, &hybrid_storage_bind_group, &[]);
+                compute.set_bind_group(2, &hybrid_aux_bind_group, &[]);
+                compute.set_bind_group(3, &hybrid_crumb_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+                // 6. Emit impact crumbs from the previous-frame velocity delta. This must run
+                // before emit_dust overwrites the previous velocities.
+                compute.set_pipeline(&self.crumb_emit_pipeline);
+                compute.set_bind_group(0, &self.hybrid_params_bind_group, &[]);
+                compute.set_bind_group(1, &hybrid_storage_bind_group, &[]);
+                compute.set_bind_group(2, &hybrid_aux_bind_group, &[]);
+                compute.set_bind_group(3, &hybrid_crumb_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+            }
             compute.set_pipeline(&self.dust_emit_pipeline);
             compute.set_bind_group(0, &self.frame_bind_group, &[]);
             compute.set_bind_group(1, &dust_emit_bind_group, &[]);
             compute.dispatch_workgroups(particle_workgroups, 1, 1);
-            compute.set_pipeline(&self.cull_pipeline);
-            compute.set_bind_group(0, &self.frame_bind_group, &[]);
-            compute.set_bind_group(1, &cull_bind_group, &[]);
-            compute.dispatch_workgroups(particle_workgroups, 1, 1);
+            if spheres_enabled {
+                compute.set_pipeline(&self.cull_pipeline);
+                compute.set_bind_group(0, &self.frame_bind_group, &[]);
+                compute.set_bind_group(1, &cull_bind_group, &[]);
+                compute.dispatch_workgroups(particle_workgroups, 1, 1);
+            }
             compute.set_pipeline(&self.soil_surface_splat_pipeline);
             compute.set_bind_group(0, &self.soil_surface_params_bind_group, &[]);
             compute.set_bind_group(1, &soil_surface_compute_bind_group, &[]);
@@ -1081,25 +1847,48 @@ impl ParticleGpuRenderer {
                 occlusion_query_set: None,
             });
             if particle_count > 0 {
-                shadow_pass.set_pipeline(&self.shadow_pipeline);
-                shadow_pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                shadow_pass.set_bind_group(1, &particle_bind_group, &[]);
-                for (bucket, mesh) in self.mesh_buffers.iter().enumerate() {
-                    shadow_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
-                    shadow_pass.set_vertex_buffer(
-                        1,
-                        bucket_instance_slice(
-                            &self.bucket_instances_buffer,
-                            bucket,
-                            particle_count,
-                        ),
+                if hybrid_enabled {
+                    // Hybrid casters: volumetric clods (sphere mesh deformed in the vertex
+                    // shader) and the opaque sparse-grain billboards.
+                    let clod_mesh = &self.mesh_buffers[0];
+                    shadow_pass.set_pipeline(&self.clod_shadow_pipeline);
+                    shadow_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    shadow_pass.set_bind_group(1, &clod_render_bind_group, &[]);
+                    shadow_pass.set_vertex_buffer(0, clod_mesh.vertex_buffer.slice(..));
+                    shadow_pass.set_index_buffer(
+                        clod_mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint16,
                     );
-                    shadow_pass
-                        .set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
-                    shadow_pass.draw_indexed_indirect(
-                        &self.bucket_indirect_buffer,
-                        (bucket * size_of::<DrawIndexedIndirectArgs>()) as u64,
-                    );
+                    shadow_pass.draw_indexed_indirect(&self.clod_indirect_buffer, 0);
+
+                    shadow_pass.set_pipeline(&self.billboard_shadow_pipeline);
+                    shadow_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    shadow_pass.set_bind_group(1, &billboard_render_bind_group, &[]);
+                    shadow_pass.draw_indirect(&self.billboard_indirect_buffer, 0);
+                }
+                if spheres_enabled {
+                    shadow_pass.set_pipeline(&self.shadow_pipeline);
+                    shadow_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                    shadow_pass.set_bind_group(1, &particle_bind_group, &[]);
+                    for (bucket, mesh) in self.mesh_buffers.iter().enumerate() {
+                        shadow_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        shadow_pass.set_vertex_buffer(
+                            1,
+                            bucket_instance_slice(
+                                &self.bucket_instances_buffer,
+                                bucket,
+                                particle_count,
+                            ),
+                        );
+                        shadow_pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint16,
+                        );
+                        shadow_pass.draw_indexed_indirect(
+                            &self.bucket_indirect_buffer,
+                            (bucket * size_of::<DrawIndexedIndirectArgs>()) as u64,
+                        );
+                    }
                 }
             }
         }
@@ -1150,7 +1939,33 @@ impl ParticleGpuRenderer {
                 world_pass.draw(0..SOIL_SURFACE_VERTEX_COUNT, 0..1);
             }
 
-            if particle_count > 0 {
+            if particle_count > 0 && hybrid_enabled {
+                // Hybrid soil representation. All three passes are opaque with depth writes,
+                // so draw order does not matter and no sorting/blending is involved.
+                let clod_mesh = &self.mesh_buffers[0];
+                world_pass.set_pipeline(&self.clod_pipeline);
+                world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                world_pass.set_bind_group(1, &clod_render_bind_group, &[]);
+                world_pass.set_bind_group(2, &self.shadow_only_bind_group, &[]);
+                world_pass.set_vertex_buffer(0, clod_mesh.vertex_buffer.slice(..));
+                world_pass
+                    .set_index_buffer(clod_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                world_pass.draw_indexed_indirect(&self.clod_indirect_buffer, 0);
+
+                world_pass.set_pipeline(&self.billboard_pipeline);
+                world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                world_pass.set_bind_group(1, &billboard_render_bind_group, &[]);
+                world_pass.set_bind_group(2, &self.shadow_only_bind_group, &[]);
+                world_pass.draw_indirect(&self.billboard_indirect_buffer, 0);
+
+                world_pass.set_pipeline(&self.crumb_pipeline);
+                world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                world_pass.set_bind_group(1, &crumb_render_bind_group, &[]);
+                world_pass.set_bind_group(2, &self.shadow_only_bind_group, &[]);
+                world_pass.draw(0..CRUMB_VERTEX_COUNT, 0..CRUMB_CAPACITY as u32);
+            }
+
+            if particle_count > 0 && spheres_enabled {
                 world_pass.set_pipeline(&self.particle_pipeline);
                 world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 world_pass.set_bind_group(1, &particle_bind_group, &[]);
@@ -1312,6 +2127,12 @@ impl ParticleGpuRenderer {
         }
     }
 
+    /// Parameters for the hybrid classification and crumb dispatches. They only depend on
+    /// renderer constants and the current hash table size, so no DEM data is read on the CPU.
+    fn hybrid_params(&self) -> HybridParamsGpu {
+        hybrid_params_for(self.hybrid_hash_table_size)
+    }
+
     fn ensure_cpu_particle_capacity(&mut self, required: usize) {
         if required <= self.cpu_particle_capacity {
             return;
@@ -1373,6 +2194,61 @@ impl ParticleGpuRenderer {
         self.previous_velocity_capacity = new_capacity;
     }
 
+    /// Grows the renderer-owned hybrid buffers together. The spatial hash holds the bucket
+    /// heads followed by one next link per grain slot; its table size is a power of two so
+    /// the WGSL bucket mask stays a bitwise AND.
+    fn ensure_hybrid_capacity(&mut self, required: usize) {
+        if required <= self.hybrid_capacity {
+            return;
+        }
+        let new_capacity = required.next_power_of_two().max(HYBRID_INITIAL_CAPACITY);
+        let new_table_size = (new_capacity * 4).next_power_of_two().max(64);
+        self.hybrid_hash_buffer = create_zero_buffer(
+            &self.device,
+            "Hybrid soil spatial hash heads and links",
+            (new_table_size + new_capacity) * size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        self.hybrid_nodes_buffer = create_zero_buffer(
+            &self.device,
+            "Hybrid soil classification nodes",
+            new_capacity * size_of::<HybridNodeGpu>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        self.clod_instances_buffer = create_zero_buffer(
+            &self.device,
+            "Hybrid soil clod instances",
+            new_capacity * size_of::<ClodInstanceGpu>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        self.clod_list_buffer = create_dynamic_buffer(
+            &self.device,
+            "Hybrid clod instance list",
+            new_capacity,
+            size_of::<u32>() as u64,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        self.billboard_list_buffer = create_dynamic_buffer(
+            &self.device,
+            "Hybrid billboard instance list",
+            new_capacity,
+            size_of::<u32>() as u64,
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        self.hybrid_hash_table_size = new_table_size;
+        self.hybrid_capacity = new_capacity;
+    }
+
     fn ensure_ground_instance_capacity(&mut self, required: usize) {
         if required <= self.ground_instance_capacity {
             return;
@@ -1390,6 +2266,40 @@ const _: () = {
     assert!(PARTICLE_MESH_FAMILY_COUNT == 2);
     assert!(PARTICLE_BUCKET_COUNT == PARTICLE_LOD_COUNT * PARTICLE_MESH_FAMILY_COUNT);
 };
+
+/// Builds the hybrid classification/debris uniforms from the renderer constants and the
+/// current power-of-two hash table size. Kept free-standing so unit tests can validate the
+/// tuning without a GPU adapter.
+fn hybrid_params_for(table_size: usize) -> HybridParamsGpu {
+    let table_size = table_size as u32;
+    HybridParamsGpu {
+        grid: [
+            HYBRID_CLAIM_RADIUS,
+            HYBRID_CLAIM_RADIUS.recip(),
+            HYBRID_DENSITY_RADIUS,
+            HYBRID_SEED_FRACTION,
+        ],
+        clods: [
+            HYBRID_MIN_DENSE_NEIGHBORS as f32,
+            HYBRID_CLOD_PADDING,
+            0.0,
+            0.0,
+        ],
+        hash: [table_size, table_size - 1, HYBRID_SEED_SALT, 0],
+        crumbs: [
+            CRUMB_CAPACITY as f32,
+            MAX_CRUMB_EMISSIONS_PER_FRAME as f32,
+            CRUMB_IMPACT_THRESHOLD,
+            CRUMB_EMISSION_GAIN,
+        ],
+        crumb_dynamics: [
+            CRUMB_GRAVITY,
+            CRUMB_DRAG,
+            CRUMB_RESTITUTION,
+            CRUMB_FLOOR_FRICTION,
+        ],
+    }
+}
 
 fn bucket_instance_slice(
     buffer: &wgpu::Buffer,
@@ -1765,6 +2675,7 @@ mod tests {
             256,
             1.0,
             wgpu::Color::BLACK,
+            crate::particle_view::ParticleDisplayMode::Hybrid,
         );
         queue.submit(Some(encoder.finish()));
         device.poll(wgpu::PollType::Wait).expect("GPU wait failed");
@@ -1789,5 +2700,555 @@ mod tests {
             "no column reached the visual visibility threshold"
         );
         assert!(max_height > 0.04, "soil surface lies below the grains");
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Hybrid soil classification and impact-debris tests.
+    // ------------------------------------------------------------------------------------
+
+    fn test_particle_at(position: [f32; 3], velocity: [f32; 3], index: u32) -> Particle {
+        let mut particle = Particle::new(position, velocity, HYBRID_NOMINAL_RADIUS, 1.0);
+        particle.clump_seed = simp_particles::clump_seed_for_index(index);
+        particle
+    }
+
+    fn read_bytes(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) -> Vec<u8> {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Hybrid test readback"),
+            size: source.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, source.size());
+        queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::Wait)
+            .expect("failed to wait for hybrid readback");
+        receiver
+            .recv()
+            .expect("hybrid map callback dropped")
+            .expect("failed to map hybrid buffer");
+        let bytes = slice.get_mapped_range().to_vec();
+        staging.unmap();
+        bytes
+    }
+
+    fn read_typed<T: Pod>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::Buffer,
+    ) -> Vec<T> {
+        bytemuck::cast_slice::<u8, T>(&read_bytes(device, queue, source)).to_vec()
+    }
+
+    struct OffscreenFrame {
+        _target: wgpu::Texture,
+        target_view: wgpu::TextureView,
+        depth: wgpu::Texture,
+        depth_view: wgpu::TextureView,
+        depth_copy: wgpu::Texture,
+        depth_copy_view: wgpu::TextureView,
+    }
+
+    fn offscreen_frame(device: &wgpu::Device, width: u32, height: u32) -> OffscreenFrame {
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Hybrid test target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let make_depth = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let depth = make_depth("Hybrid test depth");
+        let depth_copy = make_depth("Hybrid test depth copy");
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_copy_view = depth_copy.create_view(&wgpu::TextureViewDescriptor::default());
+        OffscreenFrame {
+            _target: target,
+            target_view,
+            depth,
+            depth_view,
+            depth_copy,
+            depth_copy_view,
+        }
+    }
+
+    fn render_test_frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &mut ParticleGpuRenderer,
+        particles: &[Particle],
+        frame: &OffscreenFrame,
+        mode: ParticleDisplayMode,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.render_world(
+            &mut encoder,
+            ParticleRenderSource::Cpu(particles),
+            &[],
+            &frame.target_view,
+            &frame.depth,
+            &frame.depth_view,
+            &frame.depth_copy,
+            &frame.depth_copy_view,
+            256,
+            256,
+            1.0,
+            wgpu::Color::BLACK,
+            mode,
+        );
+        queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::PollType::Wait).expect("GPU wait failed");
+    }
+
+    fn read_instance_count(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        buffer: &wgpu::Buffer,
+    ) -> u32 {
+        read_u32(device, queue, buffer)[1]
+    }
+
+    #[test]
+    fn hybrid_parameters_are_consistent_with_the_shader_contract() {
+        let params = hybrid_params_for(16_384);
+        assert!(params.grid[0] > HYBRID_DENSITY_RADIUS);
+        assert!(params.grid[2] > 0.0 && params.grid[2] < params.grid[0]);
+        assert!((params.grid[1] * params.grid[0] - 1.0).abs() < 1.0e-6);
+        assert!(params.grid[3] > 0.0 && params.grid[3] < 1.0);
+        assert!(params.clods[0] >= 1.0 && params.clods[1] >= 0.0);
+        assert_eq!(params.hash[0], 16_384);
+        assert_eq!(params.hash[1], 16_383);
+        assert_ne!(params.hash[2], 0);
+        assert_eq!(params.crumbs[0], CRUMB_CAPACITY as f32);
+        assert_eq!(params.crumbs[1], MAX_CRUMB_EMISSIONS_PER_FRAME as f32);
+        assert!(params.crumbs[2] > 0.0 && params.crumbs[3] > 0.0);
+        assert!(params.crumb_dynamics[0] > 0.0 && params.crumb_dynamics[1] > 0.0);
+        assert!(params.crumb_dynamics[2] > 0.0 && params.crumb_dynamics[2] < 1.0);
+        // The table size used by the renderer is always a power of two so the shader can
+        // mask bucket indices, and the hash buffer holds heads followed by one link per slot.
+        for capacity in [HYBRID_INITIAL_CAPACITY, 8_192, 16_384] {
+            let table = (capacity * 4).next_power_of_two().max(64);
+            assert!(table.is_power_of_two());
+            assert!(table > capacity);
+            let params = hybrid_params_for(table);
+            assert_eq!(params.hash[0] as usize, table);
+            assert_eq!(params.hash[1] as usize, table - 1);
+        }
+    }
+
+    #[test]
+    fn hybrid_gpu_classifies_dense_clods_and_sparse_billboards_from_live_positions() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping hybrid classification test");
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let frame = offscreen_frame(&device, 256, 256);
+        let dense_count: u32 = 6 * 5 * 4;
+        let sparse_count: u32 = 16;
+        // A 6x5x4 dense lattice plus isolated grains far enough apart to be sparse. The same
+        // grains are later spread out, so only their current positions change.
+        let build = |dense_spacing: f32| -> Vec<Particle> {
+            let mut particles = Vec::new();
+            for iz in 0..4u32 {
+                for iy in 0..5u32 {
+                    for ix in 0..6u32 {
+                        let index = particles.len() as u32;
+                        particles.push(test_particle_at(
+                            [
+                                -1.0 + ix as f32 * dense_spacing,
+                                1.5 + iy as f32 * dense_spacing,
+                                -0.2 + iz as f32 * dense_spacing,
+                            ],
+                            [0.0, 1.0, 0.0],
+                            index,
+                        ));
+                    }
+                }
+            }
+            for sparse in 0..sparse_count {
+                let index = particles.len() as u32;
+                particles.push(test_particle_at(
+                    [
+                        0.2 + (sparse % 4) as f32 * 0.42,
+                        1.5 + (sparse / 4) as f32 * 0.42,
+                        0.9,
+                    ],
+                    [0.0, 1.0, 0.0],
+                    index,
+                ));
+            }
+            particles
+        };
+        let dense_particles = build(0.125);
+        let spread_particles = build(0.36);
+        let total = dense_particles.len() as u32;
+        assert_eq!(total, dense_count + sparse_count);
+
+        // In-flight frame: effect_time is still zero, so the old settle-delayed soil skin is
+        // not allowed to form. The hybrid representation must already be complete.
+        renderer.last_particle_count = Some(dense_particles.len());
+        renderer.pending_reset = false;
+        renderer.effect_time = 0.0;
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &dense_particles,
+            &frame,
+            ParticleDisplayMode::Hybrid,
+        );
+        assert!(!soil_surface_ready(renderer.effect_time));
+
+        let nodes: Vec<HybridNodeGpu> = read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        let instances: Vec<ClodInstanceGpu> =
+            read_typed(&device, &queue, &renderer.clod_instances_buffer);
+        let clod_count = read_instance_count(&device, &queue, &renderer.clod_indirect_buffer);
+        let billboard_count =
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer);
+        let billboard_list: Vec<u32> = read_typed(&device, &queue, &renderer.billboard_list_buffer);
+        let clod_list: Vec<u32> = read_typed(&device, &queue, &renderer.clod_list_buffer);
+        let dense = &nodes[..dense_count as usize];
+        let sparse = &nodes[dense_count as usize..total as usize];
+
+        assert!(dense
+            .iter()
+            .all(|node| node.flags & 1 != 0 && node.density >= HYBRID_MIN_DENSE_NEIGHBORS));
+        assert!(sparse
+            .iter()
+            .all(|node| node.flags == 0 && node.cluster == u32::MAX));
+        assert!(
+            clod_count >= 2,
+            "a dense group must produce several local clods, got {clod_count}"
+        );
+        assert!(
+            clod_count < dense_count,
+            "clods must group several grains, got {clod_count} for {dense_count}"
+        );
+        assert!(billboard_count >= sparse_count && billboard_count < total);
+        let dense_members = dense
+            .iter()
+            .filter(|node| node.flags & 4 != 0 && node.cluster != u32::MAX)
+            .count() as u32;
+        assert!(dense_members >= dense_count / 2);
+
+        // Every grain is accounted for exactly once: either inside an active fitted clod or
+        // in the compacted billboard list.
+        let mut covered = vec![false; total as usize];
+        let mut members_total = 0u32;
+        for &clod_index in clod_list.iter().take(clod_count as usize) {
+            let instance = instances[clod_index as usize];
+            assert_eq!(
+                instance.identity[3], 1,
+                "clod list only holds active instances"
+            );
+            assert!(instance.identity[2] >= 1);
+            assert!(instance.center[..3].iter().all(|value| value.is_finite()));
+            for axis in [instance.axis_x, instance.axis_y, instance.axis_z] {
+                assert!(axis[..3].iter().all(|value| value.is_finite()));
+                assert!(axis[3] > 0.0 && axis[3].is_finite());
+            }
+            let axis_x = Vec3::new(instance.axis_x[0], instance.axis_x[1], instance.axis_x[2]);
+            let axis_y = Vec3::new(instance.axis_y[0], instance.axis_y[1], instance.axis_y[2]);
+            assert!((axis_x.length() - 1.0).abs() < 1.0e-3);
+            assert!(axis_x.dot(axis_y).abs() < 1.0e-3);
+            // Fitted clods stay close to the dense group, not to a global scene centre.
+            assert!(instance.center[0] > -1.4 && instance.center[0] < -0.3);
+            assert!(instance.center[1] > 1.1 && instance.center[1] < 2.5);
+            members_total += instance.identity[2];
+        }
+        for &index in billboard_list.iter().take(billboard_count as usize) {
+            assert!(!covered[index as usize]);
+            covered[index as usize] = true;
+        }
+        for index in 0..total {
+            let node = nodes[index as usize];
+            let in_active_clod = node.flags & 4 != 0
+                && node.cluster != u32::MAX
+                && instances[node.cluster as usize].identity[3] == 1;
+            assert!(
+                in_active_clod || covered[index as usize],
+                "grain {index} is neither in an active clod nor a billboard"
+            );
+        }
+        // Every grain is either covered by an active clod or drawn as a billboard. Dense
+        // grains without a seed inside the claim radius fall back to billboards as well.
+        assert_eq!(members_total, dense_members);
+        assert_eq!(members_total + billboard_count, total);
+
+        // Same grains pushed apart: the GPU reclassifies them from current positions, so
+        // clods dissolve into billboards without any settle delay or CPU readback.
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &spread_particles,
+            &frame,
+            ParticleDisplayMode::Hybrid,
+        );
+        let spread_nodes: Vec<HybridNodeGpu> =
+            read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        assert!(spread_nodes[..total as usize]
+            .iter()
+            .all(|node| node.flags == 0 && node.cluster == u32::MAX));
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.clod_indirect_buffer),
+            0
+        );
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer),
+            total
+        );
+
+        // Back together again: clods form immediately, still with the soil skin locked out.
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &dense_particles,
+            &frame,
+            ParticleDisplayMode::Hybrid,
+        );
+        assert!(!soil_surface_ready(renderer.effect_time));
+        assert!(read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) >= 2);
+        let reformed_billboards =
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer);
+        assert!(reformed_billboards >= sparse_count && reformed_billboards < total);
+
+        // Spheres is the original debug view: hybrid counters stay empty.
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &dense_particles,
+            &frame,
+            ParticleDisplayMode::Spheres,
+        );
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.clod_indirect_buffer),
+            0
+        );
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer),
+            0
+        );
+
+        // Both draws the hybrid representation and the physical sphere meshes together.
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &dense_particles,
+            &frame,
+            ParticleDisplayMode::Both,
+        );
+        assert!(read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) >= 2);
+        let both_billboards =
+            read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer);
+        assert!(both_billboards >= sparse_count && both_billboards < total);
+    }
+
+    #[test]
+    fn hybrid_gpu_impact_crumbs_emit_from_velocity_change_and_clear_on_reset() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping hybrid crumb test");
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let frame = offscreen_frame(&device, 256, 256);
+        let build = |velocity: [f32; 3], count: u32| -> Vec<Particle> {
+            (0..count)
+                .map(|index| {
+                    let column = index % 16;
+                    let row = (index / 16) % 16;
+                    let layer = index / 256;
+                    test_particle_at(
+                        [
+                            -0.9 + column as f32 * 0.12,
+                            1.3 + row as f32 * 0.12 + layer as f32 * 0.3,
+                            -0.3 + (index % 3) as f32 * 0.3,
+                        ],
+                        velocity,
+                        index,
+                    )
+                })
+                .collect()
+        };
+        let falling = build([0.0, -6.0, 0.0], 512);
+        let stopped = build([0.0, 0.6, 0.0], 512);
+
+        // First rendered frame after creation: a reset frame that only records the previous
+        // velocities. No debris is emitted yet.
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &falling,
+            &frame,
+            ParticleDisplayMode::Hybrid,
+        );
+        assert_eq!(
+            read_u32(&device, &queue, &renderer.crumb_state_buffer),
+            [0, 0]
+        );
+        let crumbs_before: Vec<CrumbGpu> =
+            read_typed(&device, &queue, &renderer.crumb_particles_buffer);
+        assert!(crumbs_before
+            .iter()
+            .all(|crumb| crumb.velocity_and_life[3] == 0.0));
+
+        // Next frame the grains decelerate hard: the GPU compares the new DEM velocities
+        // with the previous-frame history and emits a bounded burst of impact crumbs.
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &stopped,
+            &frame,
+            ParticleDisplayMode::Hybrid,
+        );
+        let state = read_u32(&device, &queue, &renderer.crumb_state_buffer);
+        // `state[0]` counts every candidate reservation; only the first `state[1]` slots
+        // below the per-frame emission budget are actually written to the ring pool.
+        assert!(state[0] >= MAX_CRUMB_EMISSIONS_PER_FRAME);
+        assert_eq!(state[1], MAX_CRUMB_EMISSIONS_PER_FRAME);
+        let crumbs: Vec<CrumbGpu> = read_typed(&device, &queue, &renderer.crumb_particles_buffer);
+        let active: Vec<CrumbGpu> = crumbs
+            .iter()
+            .copied()
+            .filter(|crumb| crumb.velocity_and_life[3] > 0.0)
+            .collect();
+        assert_eq!(active.len(), MAX_CRUMB_EMISSIONS_PER_FRAME as usize);
+        for crumb in &active {
+            assert!(crumb.position_and_size[..3]
+                .iter()
+                .all(|value| value.is_finite()));
+            assert!(crumb.velocity_and_life[..3]
+                .iter()
+                .all(|value| value.is_finite()));
+            assert!(crumb.angular_and_seed[..3]
+                .iter()
+                .all(|value| value.is_finite()));
+            let size = crumb.position_and_size[3];
+            assert!(
+                size > HYBRID_NOMINAL_RADIUS * 0.2 && size < HYBRID_NOMINAL_RADIUS * 0.8,
+                "crumb radius {size} must be a small fragment of a grain"
+            );
+            assert!(crumb.velocity_and_life[3] >= 0.7);
+            // Emission starts at the impact site of a physical grain.
+            assert!(crumb.position_and_size[0] > -1.3 && crumb.position_and_size[0] < 1.3);
+            assert!(crumb.position_and_size[1] > 1.0 && crumb.position_and_size[1] < 3.6);
+            let orientation = crumb.orientation;
+            let norm = orientation.iter().map(|value| value * value).sum::<f32>();
+            assert!((norm - 1.0).abs() < 1.0e-4);
+        }
+
+        // No deceleration on the next frame: no new crumbs, only the existing pool.
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &stopped,
+            &frame,
+            ParticleDisplayMode::Both,
+        );
+        let state = read_u32(&device, &queue, &renderer.crumb_state_buffer);
+        assert_eq!(state[0], 0, "no crumbs without a deceleration event");
+        assert_eq!(state[1], MAX_CRUMB_EMISSIONS_PER_FRAME);
+        let crumbs_after: Vec<CrumbGpu> =
+            read_typed(&device, &queue, &renderer.crumb_particles_buffer);
+        assert_eq!(
+            crumbs_after
+                .iter()
+                .filter(|crumb| crumb.velocity_and_life[3] > 0.0)
+                .count(),
+            MAX_CRUMB_EMISSIONS_PER_FRAME as usize
+        );
+
+        // Renderer reset (new particle world): the pool, its cursor and the emission budget
+        // are cleared, and the reset frame never inherits the old debris.
+        renderer.reset_effects();
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &stopped,
+            &frame,
+            ParticleDisplayMode::Hybrid,
+        );
+        assert_eq!(
+            read_u32(&device, &queue, &renderer.crumb_state_buffer),
+            [0, 0]
+        );
+        let crumbs_reset: Vec<CrumbGpu> =
+            read_typed(&device, &queue, &renderer.crumb_particles_buffer);
+        assert!(crumbs_reset
+            .iter()
+            .all(|crumb| crumb.velocity_and_life[3] == 0.0 && crumb.position_and_size[3] == 0.0));
+
+        // A larger particle count grows every renderer-owned hybrid buffer together.
+        let large: Vec<Particle> = (0..5_000u32)
+            .map(|index| {
+                test_particle_at(
+                    [
+                        -3.0 + (index % 50) as f32 * 0.12,
+                        0.6 + ((index / 50) % 50) as f32 * 0.12,
+                        (index / 2_500) as f32 * 0.10,
+                    ],
+                    [0.0, 0.0, 0.0],
+                    index,
+                )
+            })
+            .collect();
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &large,
+            &frame,
+            ParticleDisplayMode::Hybrid,
+        );
+        assert_eq!(renderer.hybrid_capacity, 8_192);
+        assert_eq!(renderer.hybrid_hash_table_size, 32_768);
+        assert_eq!(renderer.appearance_capacity, 8_192);
+        let grown_nodes: Vec<HybridNodeGpu> =
+            read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        assert!(grown_nodes[..5_000].iter().any(|node| node.flags & 4 != 0));
+        assert!(read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) > 0);
     }
 }

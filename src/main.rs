@@ -2,9 +2,11 @@ mod app;
 #[allow(dead_code)]
 mod coupling;
 mod cube;
+mod editor;
 mod hud;
 mod math;
 mod particle_renderer;
+mod particle_view;
 mod particle_visuals;
 mod particles;
 mod physics;

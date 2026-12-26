@@ -44,8 +44,8 @@ const MELT_AMPLITUDE: f32 = 0.28;
 const RELAXED_SEPARATION_FACTOR: f32 = 2.02;
 /// Maximum number of position-based overlap relaxation sweeps.
 const RELAXATION_SWEEPS: usize = 64;
-/// Gap between the lowest grain surface and the floor at the first simulated frame. The
-/// clod falls from rest from this height; it is not thrown upward before the drop.
+/// Default gap between the lowest grain surface and the floor at the first simulated frame.
+/// The clod falls from rest from this height; it is not thrown upward before the drop.
 const START_GAP: f32 = 2.0;
 
 /// The twelve nearest-neighbour offsets of an FCC lattice in half-cell units.
@@ -85,11 +85,31 @@ struct LatticeCandidate {
 /// small horizontal drift; every grain therefore has the velocity
 /// `v_cm + omega x offset` and the same angular velocity. That is an exact stress-free
 /// rigid motion for the bond network until the first contact with the floor.
+///
+/// The lowest grain surface starts 2.0 m above `floor_height`. Use
+/// [`cohesive_clod_with_drop_height`] to choose another drop height.
 pub fn cohesive_clod(
     count: usize,
     radius: f32,
     material: &SoilMaterial,
     floor_height: f32,
+) -> SoilClod {
+    cohesive_clod_with_drop_height(count, radius, material, floor_height, START_GAP)
+}
+
+/// Builds the same reproducible bonded clod with an explicit drop (spawn) height.
+///
+/// `drop_height` is the gap in metres between the lowest grain surface and the floor at the
+/// first simulated frame. It must be finite and non-negative; zero places the clod directly
+/// on the floor at rest, and larger values only translate the whole volume upward. The
+/// generated packing, bonds, velocity field and horizontal pose are identical for every
+/// drop height. `floor_height` must be finite. `count == 0` returns an empty clod.
+pub fn cohesive_clod_with_drop_height(
+    count: usize,
+    radius: f32,
+    material: &SoilMaterial,
+    floor_height: f32,
+    drop_height: f32,
 ) -> SoilClod {
     material.validate();
     assert!(
@@ -97,6 +117,10 @@ pub fn cohesive_clod(
         "particle radius must be positive"
     );
     assert!(floor_height.is_finite(), "floor height must be finite");
+    assert!(
+        drop_height.is_finite() && drop_height >= 0.0,
+        "clod drop height must be finite and non-negative"
+    );
     if count == 0 {
         return SoilClod {
             particles: Vec::new(),
@@ -218,7 +242,7 @@ pub fn cohesive_clod(
         .iter()
         .map(|position| position[1])
         .fold(f32::INFINITY, f32::min);
-    let lift = floor_height + radius + START_GAP - lowest;
+    let lift = floor_height + radius + drop_height - lowest;
     for position in &mut rotated {
         position[1] += lift;
     }
@@ -562,5 +586,103 @@ mod tests {
         for axis in 0..3 {
             assert!((a[axis] - b[axis]).abs() < 1.5e-5, "{a:?} vs {b:?}");
         }
+    }
+
+    #[test]
+    fn custom_drop_height_moves_the_lowest_surface_above_the_floor() {
+        let material = SoilMaterial::DRY_SOIL;
+        for drop_height in [0.0_f32, 0.5, 2.0, 3.75, 8.0] {
+            for floor_height in [0.0_f32, 1.5] {
+                let clod =
+                    cohesive_clod_with_drop_height(96, 0.065, &material, floor_height, drop_height);
+                assert_eq!(clod.particles.len(), 96);
+                let lowest_surface = clod
+                    .particles
+                    .iter()
+                    .map(|particle| particle.position[1] - particle.radius)
+                    .fold(f32::INFINITY, f32::min);
+                let expected = floor_height + drop_height;
+                assert!(
+                    (lowest_surface - expected).abs() < 1.0e-4,
+                    "drop {drop_height} above floor {floor_height}: lowest surface {lowest_surface}, expected {expected}"
+                );
+                let mean_vertical_velocity =
+                    clod.particles.iter().map(|p| p.velocity[1]).sum::<f32>()
+                        / clod.particles.len() as f32;
+                assert!(
+                    mean_vertical_velocity.abs() < 1.0e-5,
+                    "a clod with a custom drop height must still start from rest"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn drop_height_only_translates_the_generated_clod() {
+        let material = SoilMaterial::DRY_SOIL;
+        let base = cohesive_clod(192, 0.065, &material, 0.0);
+        let raised = cohesive_clod_with_drop_height(192, 0.065, &material, 0.0, 5.25);
+        let shift = 5.25 - START_GAP;
+        assert_eq!(base.bonds.len(), raised.bonds.len());
+        for (base_bond, raised_bond) in base.bonds.iter().zip(&raised.bonds) {
+            assert_eq!(base_bond.owner, raised_bond.owner);
+            assert_eq!(base_bond.other, raised_bond.other);
+            // The bonds are rebuilt from the translated positions, so allow the rounding
+            // noise of adding the lift before subtracting the two centres.
+            assert!((base_bond.rest_length - raised_bond.rest_length).abs() < 1.0e-5);
+            for axis in 0..3 {
+                assert!((base_bond.rest_local[axis] - raised_bond.rest_local[axis]).abs() < 1.0e-5);
+            }
+        }
+        for (base_particle, raised_particle) in base.particles.iter().zip(&raised.particles) {
+            assert!((raised_particle.position[0] - base_particle.position[0]).abs() < 1.0e-5);
+            assert!(
+                (raised_particle.position[1] - base_particle.position[1] - shift).abs() < 1.0e-4
+            );
+            assert!((raised_particle.position[2] - base_particle.position[2]).abs() < 1.0e-5);
+            for axis in 0..3 {
+                assert!(
+                    (raised_particle.velocity[axis] - base_particle.velocity[axis]).abs() < 1.0e-5
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_editor_range_upper_bound_produces_enough_lattice_sites() {
+        // The interactive editor allows up to 8192 grains. The envelope must generate at
+        // least that many lattice candidates without changing the default clod behaviour.
+        for count in [256_usize, 2048, 8192] {
+            let clod =
+                cohesive_clod_with_drop_height(count, 0.065, &SoilMaterial::DRY_SOIL, 0.0, 2.0);
+            assert_eq!(clod.particles.len(), count);
+            assert!(
+                !clod.bonds.is_empty(),
+                "count {count} lost its bond network"
+            );
+            assert!(clod
+                .particles
+                .iter()
+                .all(|particle| particle.position[1] > particle.radius));
+        }
+    }
+
+    #[test]
+    fn a_zero_count_clod_is_empty_for_any_valid_drop_height() {
+        let clod = cohesive_clod_with_drop_height(0, 0.065, &SoilMaterial::DRY_SOIL, 0.0, 4.0);
+        assert!(clod.particles.is_empty());
+        assert!(clod.bonds.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "drop height")]
+    fn negative_drop_height_is_rejected() {
+        let _ = cohesive_clod_with_drop_height(16, 0.065, &SoilMaterial::DRY_SOIL, 0.0, -0.1);
+    }
+
+    #[test]
+    #[should_panic(expected = "drop height")]
+    fn non_finite_drop_height_is_rejected() {
+        let _ = cohesive_clod_with_drop_height(16, 0.065, &SoilMaterial::DRY_SOIL, 0.0, f32::NAN);
     }
 }

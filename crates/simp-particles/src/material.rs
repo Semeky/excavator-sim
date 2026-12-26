@@ -51,7 +51,7 @@ impl SoilMaterial {
         density: 1_600.0,
         static_friction: 0.55,
         dynamic_friction: 0.38,
-        restitution: 0.10,
+        restitution: 0.02,
         cohesion: 120.0,
         stiffness: 36_000.0,
         damping: 0.04,

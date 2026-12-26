@@ -17,6 +17,10 @@ pub const PARTICLE_BUCKET_COUNT: usize = PARTICLE_LOD_COUNT * PARTICLE_MESH_FAMI
 pub const DUST_CAPACITY: usize = 2_048;
 /// Upper bound on newly emitted dust particles per rendered frame.
 pub const MAX_DUST_EMISSIONS_PER_FRAME: u32 = 48;
+/// Number of solid impact crumbs kept alive by the renderer-owned debris pool.
+pub const CRUMB_CAPACITY: usize = 1_024;
+/// Upper bound on newly emitted impact crumbs per rendered frame.
+pub const MAX_CRUMB_EMISSIONS_PER_FRAME: u32 = 28;
 
 #[cfg(test)]
 pub const PARTICLE_MATERIAL_NAMES: [&str; PARTICLE_MATERIAL_COUNT] =
