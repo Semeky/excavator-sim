@@ -16,6 +16,7 @@ pub struct RigidBody {
     pub linear_damping: f32,
     pub angular_damping: f32,
     pub awake: bool,
+    kinematic: bool,
     inv_mass: f32,
     inv_inertia_local: Vec3,
     sleep_time: f32,
@@ -50,6 +51,7 @@ impl RigidBody {
             linear_damping: 0.04,
             angular_damping: 0.12,
             awake: true,
+            kinematic: false,
             inv_mass: inverse_mass,
             inv_inertia_local: Vec3::new(inertia.x.recip(), inertia.y.recip(), inertia.z.recip()),
             sleep_time: 0.0,
@@ -59,6 +61,34 @@ impl RigidBody {
     /// Creates an immovable ground plane with a world-space normal after rotation.
     pub fn fixed_plane(position: Vec3, normal: Vec3) -> Self {
         Self::fixed(position, Quat::IDENTITY, Collider::plane(normal))
+    }
+
+    /// Creates a box whose pose and velocity are driven by game logic.
+    ///
+    /// A kinematic body pushes dynamic rigid bodies and particles, but no impulse changes its
+    /// own motion. The caller must update its pose and velocities before each simulation step.
+    #[allow(dead_code)]
+    pub fn kinematic_box(position: Vec3, orientation: Quat, half_extents: Vec3) -> Self {
+        assert!(
+            half_extents.x > 0.0 && half_extents.y > 0.0 && half_extents.z > 0.0,
+            "box half extents must be positive"
+        );
+        Self {
+            position,
+            orientation: orientation.normalized(),
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            collider: Collider::cuboid(half_extents),
+            friction: 0.7,
+            restitution: 0.05,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            awake: true,
+            kinematic: true,
+            inv_mass: 0.0,
+            inv_inertia_local: Vec3::ZERO,
+            sleep_time: 0.0,
+        }
     }
 
     fn fixed(position: Vec3, orientation: Quat, collider: Collider) -> Self {
@@ -73,6 +103,7 @@ impl RigidBody {
             linear_damping: 0.0,
             angular_damping: 0.0,
             awake: false,
+            kinematic: false,
             inv_mass: 0.0,
             inv_inertia_local: Vec3::ZERO,
             sleep_time: 0.0,
@@ -80,7 +111,7 @@ impl RigidBody {
     }
 
     pub fn is_dynamic(&self) -> bool {
-        self.inv_mass > 0.0
+        !self.kinematic && self.inv_mass > 0.0
     }
 
     pub(crate) fn inverse_mass(&self) -> f32 {
@@ -103,6 +134,17 @@ impl RigidBody {
         }
         self.linear_velocity += impulse * self.inv_mass;
         self.angular_velocity += self.inverse_inertia_world(lever_arm.cross(impulse));
+    }
+
+    /// Applies a linear impulse and a matching world-space angular impulse around the centre
+    /// of mass. Used by the particle coupling layer; impulses on kinematic bodies are ignored.
+    pub(crate) fn apply_contact_impulse(&mut self, linear_impulse: Vec3, angular_impulse: Vec3) {
+        if self.inv_mass == 0.0 {
+            return;
+        }
+        self.wake();
+        self.linear_velocity += linear_impulse * self.inv_mass;
+        self.angular_velocity += self.inverse_inertia_world(angular_impulse);
     }
 
     pub(crate) fn wake(&mut self) {

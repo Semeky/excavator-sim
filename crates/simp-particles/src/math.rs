@@ -36,3 +36,53 @@ pub(crate) fn normalized(a: V3) -> Option<V3> {
         None
     }
 }
+
+/// Normalizes a quaternion stored as `[x, y, z, w]`.
+pub(crate) fn normalized_quat(quaternion: [f32; 4]) -> Option<[f32; 4]> {
+    let len_sq = quaternion.iter().map(|value| value * value).sum::<f32>();
+    if len_sq > 1.0e-20 && len_sq.is_finite() {
+        let inverse_length = len_sq.sqrt().recip();
+        Some(quaternion.map(|value| value * inverse_length))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Rotates `vector` by the unit quaternion `[x, y, z, w]`.
+pub(crate) fn rotate_vector(quaternion: [f32; 4], vector: V3) -> V3 {
+    let imaginary = [quaternion[0], quaternion[1], quaternion[2]];
+    let doubled_cross = scale(cross(imaginary, vector), 2.0);
+    add(
+        add(vector, scale(doubled_cross, quaternion[3])),
+        cross(imaginary, doubled_cross),
+    )
+}
+
+/// Rotates `vector` by the conjugate of the unit quaternion `[x, y, z, w]`.
+pub(crate) fn rotate_vector_inverse(quaternion: [f32; 4], vector: V3) -> V3 {
+    rotate_vector(
+        [
+            -quaternion[0],
+            -quaternion[1],
+            -quaternion[2],
+            quaternion[3],
+        ],
+        vector,
+    )
+}
+
+/// Multiplies a column-major 3x3 matrix by a vector.
+pub(crate) fn matrix_vec(matrix: [[f32; 3]; 3], vector: V3) -> V3 {
+    add(
+        add(scale(matrix[0], vector[0]), scale(matrix[1], vector[1])),
+        scale(matrix[2], vector[2]),
+    )
+}

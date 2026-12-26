@@ -34,6 +34,8 @@ struct Collider {
     primary: vec4<f32>,
     // Plane: offset in x. Sphere: radius in x. Box: half extents in xyz.
     shape: vec4<f32>,
+    // Oriented box: world-from-local rotation quaternion `[x, y, z, w]`.
+    frame: vec4<f32>,
 }
 
 struct Params {
@@ -47,7 +49,7 @@ struct Params {
     material: vec4<f32>,
     // x = sleep speed, y = sleep time, z = wake speed, w = friction relaxation.
     sleep: vec4<f32>,
-    // GPU path supports up to eight static colliders, stored inline in the uniform block.
+    // GPU path supports up to eight static plane/sphere/AABB/OBB colliders inline.
     colliders: array<Collider, 8>,
 }
 
@@ -109,6 +111,44 @@ fn cell_hash(cell: vec3<i32>) -> u32 {
     return hash & (params.counts.y - 1u);
 }
 
+fn quat_rotate(quaternion: vec4<f32>, vector: vec3<f32>) -> vec3<f32> {
+    let imaginary = quaternion.xyz;
+    let doubled_cross = 2.0 * cross(imaginary, vector);
+    return vector + quaternion.w * doubled_cross + cross(imaginary, doubled_cross);
+}
+
+fn quat_rotate_inverse(quaternion: vec4<f32>, vector: vec3<f32>) -> vec3<f32> {
+    return quat_rotate(vec4<f32>(-quaternion.xyz, quaternion.w), vector);
+}
+
+fn local_box_hit(local: vec3<f32>, half_extents: vec3<f32>, radius: f32) -> ColliderHit {
+    let closest = clamp(local, -half_extents, half_extents);
+    let outside = local - closest;
+    let distance_squared = dot(outside, outside);
+    if (distance_squared > 1.0e-16) {
+        let distance = sqrt(distance_squared);
+        if (distance >= radius) {
+            return missed();
+        }
+        return ColliderHit(outside / distance, radius - distance);
+    }
+
+    // The centre is inside or on the box: leave through the closest face.
+    var best_distance = half_extents.x - abs(local.x);
+    var normal = vec3<f32>(select(-1.0, 1.0, local.x >= 0.0), 0.0, 0.0);
+    let distance_y = half_extents.y - abs(local.y);
+    if (distance_y < best_distance) {
+        best_distance = distance_y;
+        normal = vec3<f32>(0.0, select(-1.0, 1.0, local.y >= 0.0), 0.0);
+    }
+    let distance_z = half_extents.z - abs(local.z);
+    if (distance_z < best_distance) {
+        best_distance = distance_z;
+        normal = vec3<f32>(0.0, 0.0, select(-1.0, 1.0, local.z >= 0.0));
+    }
+    return ColliderHit(normal, radius + max(best_distance, 0.0));
+}
+
 fn collider_hit(particle: Particle, collider: Collider) -> ColliderHit {
     if (collider.kind == 0u) {
         let signed_distance = dot(collider.primary.xyz, particle.position) + collider.shape.x;
@@ -135,34 +175,24 @@ fn collider_hit(particle: Particle, collider: Collider) -> ColliderHit {
         return ColliderHit(normal, combined_radius - distance);
     }
 
-    // Axis-aligned box: test the closest point on the box first.
-    let local = particle.position - collider.primary.xyz;
-    let half_extents = collider.shape.xyz;
-    let closest = clamp(local, -half_extents, half_extents);
-    let outside = local - closest;
-    let distance_squared = dot(outside, outside);
-    if (distance_squared > 1.0e-16) {
-        let distance = sqrt(distance_squared);
-        if (distance >= particle.radius) {
+    if (collider.kind == 3u) {
+        let local = quat_rotate_inverse(
+            collider.frame,
+            particle.position - collider.primary.xyz,
+        );
+        let local_hit = local_box_hit(local, collider.shape.xyz, particle.radius);
+        if (local_hit.penetration <= 0.0) {
             return missed();
         }
-        return ColliderHit(outside / distance, particle.radius - distance);
+        return ColliderHit(
+            quat_rotate(collider.frame, local_hit.normal),
+            local_hit.penetration,
+        );
     }
 
-    // The centre is inside or on the box: leave through the closest face.
-    var best_distance = half_extents.x - abs(local.x);
-    var normal = vec3<f32>(select(-1.0, 1.0, local.x >= 0.0), 0.0, 0.0);
-    let distance_y = half_extents.y - abs(local.y);
-    if (distance_y < best_distance) {
-        best_distance = distance_y;
-        normal = vec3<f32>(0.0, select(-1.0, 1.0, local.y >= 0.0), 0.0);
-    }
-    let distance_z = half_extents.z - abs(local.z);
-    if (distance_z < best_distance) {
-        best_distance = distance_z;
-        normal = vec3<f32>(0.0, 0.0, select(-1.0, 1.0, local.z >= 0.0));
-    }
-    return ColliderHit(normal, particle.radius + max(best_distance, 0.0));
+    // Axis-aligned box (kind == 2): test the closest point on the box first.
+    let local = particle.position - collider.primary.xyz;
+    return local_box_hit(local, collider.shape.xyz, particle.radius);
 }
 
 // Normal contact force on the first particle. Friction reuses the boundary velocities from

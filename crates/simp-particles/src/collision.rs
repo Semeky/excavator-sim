@@ -1,6 +1,9 @@
-//! Contacts between a soft-sphere particle and static environment geometry.
+//! Contacts between a soft-sphere particle and environment or rigid-body geometry.
 
-use crate::math::{dot, length_squared, normalized, scale, sub, V3};
+use crate::math::{
+    add, cross, dot, length_squared, matrix_vec, normalized, normalized_quat, rotate_vector,
+    rotate_vector_inverse, scale, sub, V3,
+};
 use crate::particle::Particle;
 
 /// Infinite solid half-space. The free side satisfies `dot(normal, position) + offset >= 0`.
@@ -29,12 +32,60 @@ impl PlaneCollider {
     }
 }
 
-/// Static obstacle that particles can touch. Boxes are axis-aligned.
+/// Oriented box obstacle that particles can touch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObbCollider {
+    center: V3,
+    half_extents: V3,
+    /// Unit quaternion `[x, y, z, w]` mapping local box axes into world space.
+    orientation: [f32; 4],
+}
+
+impl ObbCollider {
+    pub fn new(center: V3, half_extents: V3, orientation: [f32; 4]) -> Self {
+        assert!(
+            half_extents
+                .iter()
+                .all(|component| component.is_finite() && *component > 0.0),
+            "oriented box half extents must be positive"
+        );
+        assert!(
+            center.iter().all(|component| component.is_finite()),
+            "oriented box center must be finite"
+        );
+        let orientation = normalized_quat(orientation)
+            .expect("oriented box quaternion must be finite and non-zero");
+        Self {
+            center,
+            half_extents,
+            orientation,
+        }
+    }
+
+    pub fn center(&self) -> V3 {
+        self.center
+    }
+
+    pub fn half_extents(&self) -> V3 {
+        self.half_extents
+    }
+
+    pub fn orientation(&self) -> [f32; 4] {
+        self.orientation
+    }
+
+    fn local_point(&self, point: V3) -> V3 {
+        rotate_vector_inverse(self.orientation, sub(point, self.center))
+    }
+}
+
+/// Static or moving obstacle that particles can touch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ParticleCollider {
     Plane(PlaneCollider),
     Sphere { center: V3, radius: f32 },
     Aabb { center: V3, half_extents: V3 },
+    Obb(ObbCollider),
 }
 
 impl ParticleCollider {
@@ -70,18 +121,124 @@ impl ParticleCollider {
             half_extents,
         }
     }
+
+    pub fn obb(center: V3, half_extents: V3, orientation: [f32; 4]) -> Self {
+        Self::Obb(ObbCollider::new(center, half_extents, orientation))
+    }
+
+    /// Reference point used as the centre of mass by [`ParticleContactBody::kinematic`].
+    pub fn center(&self) -> V3 {
+        match *self {
+            Self::Plane(_) => [0.0; 3],
+            Self::Sphere { center, .. }
+            | Self::Aabb { center, .. }
+            | Self::Obb(ObbCollider { center, .. }) => center,
+        }
+    }
 }
 
-/// A static contact in the particle's frame.
+/// A contact in the particle's frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceContact {
     /// Unit normal pointing out of the solid and toward the particle.
     pub normal: V3,
     /// Positive overlap depth in metres.
     pub penetration: f32,
+    /// Approximate contact point on the solid surface in world space.
+    pub point: V3,
 }
 
-/// Computes the deepest point of overlap between a spherical particle and a static collider.
+/// A rigid body as seen by the particle solver.
+///
+/// `inverse_mass == 0` and a zero inverse-inertia tensor describe either immovable static
+/// geometry or a kinematic body. Giving such a body non-zero velocity makes its surface drag
+/// particles along, while still preventing particles from moving the body itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParticleContactBody {
+    pub collider: ParticleCollider,
+    pub center_of_mass: V3,
+    pub linear_velocity: V3,
+    pub angular_velocity: V3,
+    pub inverse_mass: f32,
+    /// Column-major world-space inverse inertia tensor around `center_of_mass`.
+    pub inverse_inertia: [[f32; 3]; 3],
+}
+
+impl ParticleContactBody {
+    /// Creates a moving body with infinite mass.
+    pub fn kinematic(
+        collider: ParticleCollider,
+        linear_velocity: V3,
+        angular_velocity: V3,
+    ) -> Self {
+        Self::dynamic(
+            collider,
+            collider.center(),
+            linear_velocity,
+            angular_velocity,
+            0.0,
+            [[0.0; 3]; 3],
+        )
+    }
+
+    /// Creates a body with finite mass and a world-space inverse inertia tensor.
+    pub fn dynamic(
+        collider: ParticleCollider,
+        center_of_mass: V3,
+        linear_velocity: V3,
+        angular_velocity: V3,
+        inverse_mass: f32,
+        inverse_inertia: [[f32; 3]; 3],
+    ) -> Self {
+        assert!(
+            center_of_mass.iter().all(|value| value.is_finite())
+                && linear_velocity.iter().all(|value| value.is_finite())
+                && angular_velocity.iter().all(|value| value.is_finite()),
+            "contact body state must be finite"
+        );
+        assert!(
+            inverse_mass.is_finite() && inverse_mass >= 0.0,
+            "contact body inverse mass must be finite and non-negative"
+        );
+        assert!(
+            inverse_inertia
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite()),
+            "contact body inverse inertia must be finite"
+        );
+        Self {
+            collider,
+            center_of_mass,
+            linear_velocity,
+            angular_velocity,
+            inverse_mass,
+            inverse_inertia,
+        }
+    }
+
+    /// World-space velocity of the body material at `point`.
+    pub fn point_velocity(&self, point: V3) -> V3 {
+        add(
+            self.linear_velocity,
+            cross(self.angular_velocity, sub(point, self.center_of_mass)),
+        )
+    }
+
+    /// Inverse effective mass along `direction` for a contact at `lever` from the centre of
+    /// mass. Includes the rotational contribution `(r x d)^T I^-1 (r x d)`.
+    pub fn inverse_effective_mass_at(&self, lever: V3, direction: V3) -> f32 {
+        let angular_axis = cross(lever, direction);
+        self.inverse_mass + dot(angular_axis, matrix_vec(self.inverse_inertia, angular_axis))
+    }
+
+    /// Inverse effective mass for a contact at a world-space point.
+    pub fn inverse_effective_mass(&self, point: V3, direction: V3) -> f32 {
+        self.inverse_effective_mass_at(sub(point, self.center_of_mass), direction)
+    }
+}
+
+/// Computes the deepest point of overlap between a spherical particle and a collider.
 pub fn contact_with(particle: &Particle, collider: &ParticleCollider) -> Option<SurfaceContact> {
     match *collider {
         ParticleCollider::Plane(plane) => plane_contact(particle, plane),
@@ -90,16 +247,14 @@ pub fn contact_with(particle: &Particle, collider: &ParticleCollider) -> Option<
             center,
             half_extents,
         } => aabb_contact(particle, center, half_extents),
+        ParticleCollider::Obb(obb) => obb_contact(particle, obb),
     }
 }
 
 fn plane_contact(particle: &Particle, plane: PlaneCollider) -> Option<SurfaceContact> {
     let signed_distance = dot(plane.normal, particle.position) + plane.offset;
     let penetration = particle.radius - signed_distance;
-    (penetration > 0.0).then_some(SurfaceContact {
-        normal: plane.normal,
-        penetration,
-    })
+    (penetration > 0.0).then(|| surface_contact(particle, plane.normal, penetration))
 }
 
 fn sphere_contact(particle: &Particle, center: V3, radius: f32) -> Option<SurfaceContact> {
@@ -113,14 +268,30 @@ fn sphere_contact(particle: &Particle, center: V3, radius: f32) -> Option<Surfac
     let (normal, distance) = normalized(delta)
         .map(|normal| (normal, distance_squared.sqrt()))
         .unwrap_or(([0.0, 1.0, 0.0], 0.0));
-    Some(SurfaceContact {
+    Some(surface_contact(
+        particle,
         normal,
-        penetration: combined_radius - distance,
-    })
+        combined_radius - distance,
+    ))
 }
 
 fn aabb_contact(particle: &Particle, center: V3, half_extents: V3) -> Option<SurfaceContact> {
-    let local = sub(particle.position, center);
+    let (normal, penetration) = local_box_contact(
+        sub(particle.position, center),
+        half_extents,
+        particle.radius,
+    )?;
+    Some(surface_contact(particle, normal, penetration))
+}
+
+fn obb_contact(particle: &Particle, obb: ObbCollider) -> Option<SurfaceContact> {
+    let local = obb.local_point(particle.position);
+    let (local_normal, penetration) = local_box_contact(local, obb.half_extents, particle.radius)?;
+    let normal = rotate_vector(obb.orientation, local_normal);
+    Some(surface_contact(particle, normal, penetration))
+}
+
+fn local_box_contact(local: V3, half_extents: V3, radius: f32) -> Option<(V3, f32)> {
     let closest = [
         local[0].clamp(-half_extents[0], half_extents[0]),
         local[1].clamp(-half_extents[1], half_extents[1]),
@@ -131,13 +302,10 @@ fn aabb_contact(particle: &Particle, center: V3, half_extents: V3) -> Option<Sur
 
     if distance_squared > 1.0e-16 {
         let distance = distance_squared.sqrt();
-        if distance >= particle.radius {
+        if distance >= radius {
             return None;
         }
-        return Some(SurfaceContact {
-            normal: scale(outside, distance.recip()),
-            penetration: particle.radius - distance,
-        });
+        return Some((scale(outside, distance.recip()), radius - distance));
     }
 
     // The centre lies inside or exactly on the box. Pick the nearest face and push the
@@ -153,10 +321,18 @@ fn aabb_contact(particle: &Particle, center: V3, half_extents: V3) -> Option<Sur
     }
     let mut normal = [0.0; 3];
     normal[best_axis] = if local[best_axis] < 0.0 { -1.0 } else { 1.0 };
-    Some(SurfaceContact {
+    Some((normal, radius + best_distance.max(0.0)))
+}
+
+fn surface_contact(particle: &Particle, normal: V3, penetration: f32) -> SurfaceContact {
+    SurfaceContact {
         normal,
-        penetration: particle.radius + best_distance.max(0.0),
-    })
+        penetration,
+        point: sub(
+            particle.position,
+            scale(normal, particle.radius - penetration),
+        ),
+    }
 }
 
 /// Returns the signed distance from a point to the nearest static collider surface.
@@ -186,6 +362,24 @@ pub fn signed_distance(point: V3, collider: &ParticleCollider) -> f32 {
             } else {
                 let distance = (0..3)
                     .map(|axis| half_extents[axis] - local[axis].abs())
+                    .fold(f32::INFINITY, f32::min);
+                -distance
+            }
+        }
+        ParticleCollider::Obb(obb) => {
+            let local = obb.local_point(point);
+            let closest = [
+                local[0].clamp(-obb.half_extents[0], obb.half_extents[0]),
+                local[1].clamp(-obb.half_extents[1], obb.half_extents[1]),
+                local[2].clamp(-obb.half_extents[2], obb.half_extents[2]),
+            ];
+            let delta = sub(local, closest);
+            let outside = length_squared(delta).sqrt();
+            if outside > 0.0 {
+                outside
+            } else {
+                let distance = (0..3)
+                    .map(|axis| obb.half_extents[axis] - local[axis].abs())
                     .fold(f32::INFINITY, f32::min);
                 -distance
             }
@@ -278,5 +472,43 @@ mod tests {
         assert_vec(left.normal, [1.0, 0.0, 0.0]);
         let back = contact_with(&at([0.0, 0.5, 1.95]), &tray[4]).expect("back wall");
         assert_vec(back.normal, [0.0, 0.0, -1.0]);
+    }
+
+    #[test]
+    fn oriented_box_contact_uses_the_rotated_local_frame() {
+        let half_angle = std::f32::consts::FRAC_PI_4;
+        let quarter_turn_about_z = [0.0, 0.0, half_angle.sin(), half_angle.cos()];
+        let block = ParticleCollider::obb([0.0; 3], [1.0, 0.5, 0.5], quarter_turn_about_z);
+
+        // Local +X becomes world +Y after a quarter turn around Z.
+        let contact = contact_with(&at([0.0, 1.07, 0.0]), &block).expect("rotated face");
+        assert_vec(contact.normal, [0.0, 1.0, 0.0]);
+        assert!((contact.penetration - 0.03).abs() < 1.0e-5);
+        assert_vec(contact.point, [0.0, 1.0, 0.0]);
+        assert!(contact_with(&at([1.07, 0.0, 0.0]), &block).is_none());
+        assert!((signed_distance([0.0, 1.07, 0.0], &block) - 0.07).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn contact_body_velocity_and_effective_mass_include_rotation() {
+        let collider = ParticleCollider::obb([0.0; 3], [0.5; 3], [0.0, 0.0, 0.0, 1.0]);
+        let body = ParticleContactBody::dynamic(
+            collider,
+            [0.0; 3],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0],
+            0.5,
+            [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]],
+        );
+
+        assert_vec(body.point_velocity([0.5, 0.0, 0.0]), [1.0, 1.0, 0.0]);
+        let lever = [0.5, 0.0, 0.0];
+        let direction = [0.0, 1.0, 0.0];
+        // 1/m + (r x d)^T I^-1 (r x d) = 0.5 + 0.5^2 * 4 = 1.5.
+        assert!((body.inverse_effective_mass_at(lever, direction) - 1.5).abs() < 1.0e-6);
+
+        let kinematic = ParticleContactBody::kinematic(collider, [2.0, 0.0, 0.0], [0.0; 3]);
+        assert_vec(kinematic.point_velocity([0.25, 0.25, 0.0]), [2.0, 0.0, 0.0]);
+        assert_eq!(kinematic.inverse_effective_mass_at(lever, direction), 0.0);
     }
 }

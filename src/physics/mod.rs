@@ -64,7 +64,6 @@ impl World {
         index
     }
 
-    #[cfg(test)]
     pub fn bodies(&self) -> &[RigidBody] {
         &self.bodies
     }
@@ -73,7 +72,6 @@ impl World {
         &self.bodies[index]
     }
 
-    #[cfg(test)]
     pub fn body_mut(&mut self, index: usize) -> &mut RigidBody {
         &mut self.bodies[index]
     }
@@ -458,5 +456,32 @@ mod tests {
         }
 
         assert_eq!(run(), run());
+    }
+
+    #[test]
+    fn game_scripted_kinematic_box_pushes_a_dynamic_cube() {
+        let mut world = World::new(Vec3::ZERO);
+        let dynamic_index = world.add_body(cube(Vec3::ZERO, Quat::IDENTITY));
+        let kinematic_index = world.add_body(RigidBody::kinematic_box(
+            Vec3::new(-0.9, 0.0, 0.0),
+            Quat::IDENTITY,
+            Vec3::new(0.2, 0.2, 0.2),
+        ));
+        let speed = 0.8_f32;
+        let steps = (1.0 / DEFAULT_FIXED_DT).round() as u32;
+        for step in 1..=steps {
+            world.body_mut(kinematic_index).position.x =
+                -0.9 + speed * step as f32 * DEFAULT_FIXED_DT;
+            world.body_mut(kinematic_index).linear_velocity = Vec3::new(speed, 0.0, 0.0);
+            world.step(DEFAULT_FIXED_DT);
+        }
+
+        let dynamic = world.body(dynamic_index);
+        let kinematic = world.body(kinematic_index);
+        assert!(dynamic.position.x > 0.1, "x = {}", dynamic.position.x);
+        assert!(dynamic.linear_velocity.x > 0.1);
+        assert!((kinematic.position.x - (-0.9 + speed)).abs() < 1.0e-5);
+        assert!(!kinematic.is_dynamic());
+        assert!(kinematic.awake);
     }
 }

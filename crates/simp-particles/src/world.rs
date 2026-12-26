@@ -1,6 +1,6 @@
 //! A CPU particle world: particles, material, static colliders and a reusable DEM solver.
 
-use crate::collision::{contact_with, ParticleCollider};
+use crate::collision::{contact_with, ParticleCollider, ParticleContactBody};
 use crate::material::ParticleMaterial;
 use crate::math::length_squared;
 use crate::particle::Particle;
@@ -92,6 +92,20 @@ impl ParticleWorld {
     pub fn step(&mut self, dt: f32) {
         self.solver
             .step(&mut self.particles, &self.material, &self.colliders, dt);
+    }
+
+    /// Advances one step with static colliders plus moving or dynamic contact bodies.
+    ///
+    /// Per-body reactions from this step are available through
+    /// [`crate::DemSolver::body_impulses`].
+    pub fn step_with_bodies(&mut self, bodies: &[ParticleContactBody], dt: f32) {
+        self.solver.step_with_bodies(
+            &mut self.particles,
+            &self.material,
+            &self.colliders,
+            bodies,
+            dt,
+        );
     }
 
     pub fn diagnostics(&self) -> ParticleDiagnostics {

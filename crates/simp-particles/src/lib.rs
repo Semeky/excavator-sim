@@ -3,7 +3,9 @@
 //! The CPU path in this crate is always available and has no graphics dependency. Enabling
 //! the `gpu` feature adds a wgpu compute backend which evaluates the same contact law on the
 //! particle storage buffer. See [`Particle`], [`ParticleMaterial`], [`SpatialGrid`],
-//! [`DemSolver`], [`ParticleCollider`] and [`ParticleWorld`].
+//! [`DemSolver`], [`ParticleCollider`], [`ParticleContactBody`], [`ParticleBodyImpulse`] and
+//! [`ParticleWorld`]. The CPU path supports oriented boxes, moving/dynamic contact bodies and
+//! equal-and-opposite body impulses; the GPU path supports static plane/sphere/AABB/OBB shapes.
 
 mod math;
 
@@ -18,12 +20,13 @@ pub mod world;
 pub mod gpu;
 
 pub use collision::{
-    contact_with, ground, tray_colliders, ParticleCollider, PlaneCollider, SurfaceContact,
+    contact_with, ground, tray_colliders, ObbCollider, ParticleCollider, ParticleContactBody,
+    PlaneCollider, SurfaceContact,
 };
 pub use grid::SpatialGrid;
 pub use material::ParticleMaterial;
 pub use particle::Particle;
-pub use solver::{DemSolver, STANDARD_GRAVITY};
+pub use solver::{DemSolver, ParticleBodyImpulse, STANDARD_GRAVITY};
 pub use world::{ParticleDiagnostics, ParticleWorld};
 
 /// Recommended DEM step: 480 Hz resolves the stiff contacts of the default soil material.

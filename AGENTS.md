@@ -15,14 +15,18 @@
   `simp-particles` не зависит от `wgpu`; feature `gpu` добавляет `wgpu` и compute-путь.
 - Включённые бэкенды `wgpu`: DX12, Metal, Vulkan, GLES и WGSL. `wgpu` подключён
   с `default-features = false`; при изменении списка платформ проверь `Cargo.toml`.
-- Текущий срез: собственный рендерер, DEM-частицы (CPU и GPU compute), прежнее
-  CPU-ядро твёрдых тел, фиксированные шаги и FPS-оверлей. ECS, ассет-пайплайна,
+- Текущий срез: собственный рендерер, DEM-частицы (CPU и GPU compute), CPU-ядро
+  твёрдых тел, двусторонняя связь частиц с телами, кинематические боксы, фиксированные
+  шаги и FPS-оверлей. Сценария с кинематическими стенками в окне нет: связь и
+  кинематические OBB проверяются тестами и доступны через CPU API. Экспериментальная
+  сцена с ковшом удалена, клавиша **4** не назначена. ECS, ассет-пайплайна,
   внешней физической библиотеки, UI-фреймворка, звука и сети здесь намеренно нет.
-- 66 обычных тестов и 2 больших `#[ignore]`-теста (3072 частицы, CPU и GPU).
+- 76 обычных тестов и 2 больших `#[ignore]`-теста (3072 частицы, CPU и GPU).
   GPU-тесты создают headless-адаптер, если он есть, и пропускаются без него;
   `cargo test -p simp-particles` без `--features gpu` компилирует только CPU-ядро.
-- Визуально проверено на Windows 11 с release-сборкой на Vulkan (GTX 1070). Linux и
-  macOS не запускались; не заявляй об их проверке без фактического запуска.
+- Визуально проверено на Windows 11 с release-сборкой на Vulkan (GTX 1070): GPU-куча
+  по умолчанию, CPU-куча и режим твёрдых тел. Linux и macOS не запускались; не заявляй
+  об их проверке без фактического запуска.
 - CI не настроен: все проверки запускай локально.
 
 ## Команды
@@ -30,10 +34,10 @@
 Выполнять из корня репозитория (примеры для PowerShell, синтаксис Cargo одинаков на всех ОС):
 
 ```powershell
-cargo run --release --locked                                            # приложение, по умолчанию GPU-частицы
+cargo run --release --locked                                            # приложение, по умолчанию GPU-куча
 cargo fmt --all -- --check                                              # форматирование
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked                          # 66 обычных тестов
+cargo test --workspace --all-features --locked                          # 76 обычных тестов
 cargo test --release -p simp-particles --all-features --locked -- --ignored
 cargo build --release --locked                                          # release-сборка
 cargo run --release -p simp-particles --example pile_bench -- 3072 10   # CPU DEM
@@ -57,9 +61,10 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072
 
 | Файл | Что здесь менять |
 | --- | --- |
-| `src/main.rs` | Точка входа: `EventLoop`, `ControlFlow::Poll`, `run_app`, проброс `AppError` в `main`. |
-| `src/app.rs` | `SimpApp` и `ApplicationHandler`: окно, клавиши **1/2/3** (кубы / CPU-частицы / GPU-частицы), Esc, resize/DPI, окклюзия, два `FixedTimestep`, FPS, `SurfaceError`. Переключение на частицы создаёт демо заново. |
-| `src/particles.rs` | `ParticleDemo`: выбор CPU/GPU backend, `pour_pile`, один статический пол, `ParticleRenderSource` для рендера. GPU-мир лежит в `Box`, чтобы не раздувать enum. |
+| `src/main.rs` | Точка входа: `EventLoop`, `ControlFlow::Poll`, `run_app`, проброс `AppError` в `main`; подключает интеграционный модуль `coupling`. |
+| `src/app.rs` | `SimpApp` и `ApplicationHandler`: окно, клавиши **1/2/3** (кубы / CPU-частицы / GPU-частицы; **4** не назначена), Esc, resize/DPI, окклюзия, два `FixedTimestep`, FPS, `SurfaceError`. Режим по умолчанию — GPU-частицы. Переключение на частицы создаёт сцену заново. |
+| `src/particles.rs` | `ParticleDemo`: выбор CPU/GPU backend, `pour_pile`, статичная земля-`RenderBox`, `ParticleRenderSource` для рендера. GPU-мир лежит в `Box`, чтобы не раздувать enum. |
+| `src/coupling.rs` | Внутрикрейтовый `CoupledWorld`: строит `ParticleContactBody` из rigid-тел, шагает DEM, применяет `ParticleBodyImpulse` к динамическим телам и затем шагает `physics::World`; интерактивные окна его не вызывают. |
 | `src/sphere.rs` | Процедурная сфера 20×10: `CubeVertex`-совместимые позиции/нормали, индексы u16, тесты радиуса, нормалей и обхода. |
 | `src/scene.rs` | Демо-сцена: `World`, три куба, плоскость, цвета, `Scene::render_boxes()`. Здесь меняют стартовые позы и визуальную палитру. |
 | `src/renderer.rs` | `wgpu`: surface, adapter/device, три пайплайна (боксы, сферы-частицы, HUD). API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов и `render_particles(source, boxes, …)` для частиц. CPU-частицы загружаются в собственный storage-буфер; GPU-буфер только читается vertex-шейдером. |
@@ -67,7 +72,7 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072
 | `src/math.rs` | `Vec3`, `Quat`, column-major `Mat4`; `look_at_rh`, `perspective_rh`, `from_trs`, `normal_matrix`. Внешней math-библиотеки нет. |
 | `src/hud.rs` | `FpsCounter`, `format_fps`, `UiVertex`, `build_fps_vertices`, растровые глифы 5×7 и тесты HUD. |
 | `src/physics/mod.rs` | `World`, гравитация, шаг симуляции, контактный пайплайн, коррекция позиций, сон островов, интеграционные тесты физики. |
-| `src/physics/body.rs` | `RigidBody`: масса, инерция, импульсы, интеграция скорости/позиции/кватерниона. |
+| `src/physics/body.rs` | `RigidBody`: масса, инерция, импульсы, интеграция скорости/позиции/кватерниона, `kinematic_box` (нулевая обратная масса, ненулевые скорость/поза от игры), `apply_contact_impulse`. |
 | `src/physics/collider.rs` | `Collider::{Box, Plane}`, `bounding_radius`. |
 | `src/physics/collision.rs` | SAT, обрезка граней, `ContactPoint`, `ContactManifold`, детекторы box/box и box/plane. |
 | `src/physics/solver.rs` | Последовательные импульсы, трение Кулона, `ContactImpulse` и warm start. |
@@ -78,25 +83,28 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072
 | `crates/simp-particles/src/particle.rs` | `Particle` 32 байта: position vec3 @0, radius @12, velocity vec3 @16, mass @28; `Pod/Zeroable`. |
 | `crates/simp-particles/src/material.rs` | `ParticleMaterial` сухого грунта: density 1600, stiffness 36 000, friction 0.25, restitution 0.12, drag 0.02. `mass_for_radius`, `damping_ratio`. |
 | `crates/simp-particles/src/grid.rs` | `SpatialGrid`: hashed linked cells, `rebuild` O(n), `for_each_neighbor` по 27 ячейкам. Хеш и размер клетки должны совпадать с WGSL. |
-| `crates/simp-particles/src/collision.rs` | `ParticleCollider::{Plane,Sphere,Aabb}`, `PlaneCollider`, `SurfaceContact`, `ground`, `tray_colliders`; нормаль контакта наружу к частице. |
-| `crates/simp-particles/src/solver.rs` | CPU `DemSolver`: нормальная пружина+демпфер, последовательные импульсы Кулона, сон, гравитация. Константы шага и сна. |
-| `crates/simp-particles/src/world.rs` | CPU `ParticleWorld`, диагностика, O(n²) `max_penetration` только для тестов/бенчмарка (не вызывай каждый кадр). |
+| `crates/simp-particles/src/collision.rs` | `ParticleCollider::{Plane,Sphere,Aabb,Obb}`, `ObbCollider`, `ParticleContactBody`, `SurfaceContact` с точкой контакта, `ground`, `tray_colliders`; нормаль контакта наружу к частице. `ParticleContactBody::point_velocity` и `inverse_effective_mass` учитывают линейную и угловую скорость/инерцию. |
+| `crates/simp-particles/src/solver.rs` | CPU `DemSolver`: нормальная пружина+демпфер, последовательные импульсы Кулона, контакты с телами, сон, гравитация. `step_with_bodies` возвращает `ParticleBodyImpulse`; `step` — прежняя обёртка без тел. Константы шага и сна. |
+| `crates/simp-particles/src/world.rs` | CPU `ParticleWorld`, `step_with_bodies`, диагностика, O(n²) `max_penetration` только для тестов/бенчмарка (не вызывай каждый кадр). |
 | `crates/simp-particles/src/gpu.rs` | `GpuParticleWorld`: 4 storage-буфера, 8 compute-пайплайнов, 4 Jacobi-прохода трения, readback-методы для тестов/бенчмарка. |
-| `crates/simp-particles/src/gpu/dem.wgsl` | Все compute entry points DEM. ABI `GpuParams` 464 байта, `GridEntry` 16, `Collider` 48, `ForceRecord` 32. |
+| `crates/simp-particles/src/gpu/dem.wgsl` | Все compute entry points DEM. ABI `GpuParams` 592 байта, `GridEntry` 16, `Collider` 64, `ForceRecord` 32. `Collider.kind = 3` — статический OBB с кватернионом в `frame`. |
 | `crates/simp-particles/examples/pile_bench.rs` | Headless CPU-бенчмарк и метрики кучи (по умолчанию 3072 частицы, 10 с, открытый пол). |
 | `crates/simp-particles/examples/gpu_bench.rs` | Headless GPU-бенчмарк (3072 частицы, 12 с), проверяет конечность состояний; требует feature `gpu`. |
 | `README.md` | Пользовательская документация: запуск, физика, рендер, параметры, ручные проверки. Обновляй при изменении поведения. |
-| `docs/preview.png` | Реальный кадр 1280×720: GPU-куча из 3072 частиц после остановки, все спят. |
-| `docs/falling.png` | Реальный кадр 1280×720: тот же GPU-режим до удара (плотное облако из 3072 частиц). |
+| `docs/preview.png` | Реальный кадр 1280×720: GPU-куча из 3072 частиц после оседания. |
+| `docs/falling.png` | Реальный кадр 1280×720: облако из 3072 частиц перед падением. |
 
 Направление зависимостей: `main -> app`; `app -> {particles, scene, renderer, hud, physics(timestep)}`;
 `particles -> {simp-particles, scene::RenderBox, renderer-wgpu-types}`;
+`coupling -> {simp-particles, physics, math}`;
 `renderer -> {scene, cube, sphere, hud, math, particles::ParticleRenderSource}`;
 `scene -> {physics, math}`; `physics -> math`. `simp-particles` без feature `gpu` знает
 только `std` и `bytemuck`; `gpu` включает optional-зависимость `wgpu`. `pollster` — только
 dev-dependency для GPU-примеров и тестов. `app` выбирает backend и шагает его, `renderer`
-не шагает физику и не читает GPU-данные на CPU. `physics` (твёрдые тела) и
-`simp-particles` пока не связаны.
+не шагает физику и не читает GPU-данные на CPU. `simp-particles` по-прежнему не знает
+о `physics`: интеграционный слой живёт в корневом `coupling.rs` (не встроен в окна) и передаёт
+тела как `ParticleContactBody`/`ParticleBodyImpulse`. GPU-путь не поддерживает движущиеся и
+динамические тела; полная связь и кинематика — CPU-путь.
 
 ## Инварианты и частые ошибки
 
@@ -128,7 +136,7 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
    `CUBE_VERTEX_ATTRIBUTES` и `INSTANCE_ATTRIBUTES` — разные массивы; не передавай
    инстансные атрибуты в vertex-layout куба. `light_direction.xyz` направлен **на источник**,
    `light_color.a` — интенсивность, `albedo.rgb` — линейный albedo. ABI частиц описан в
-   пунктах 12–13 ниже.
+   пунктах 12–15 ниже.
 5. **Куб, сцена и нормальная матрица.** `cube::HALF_EXTENT = 0.9` — размер меша;
    физический куб имеет `scene::CUBE_HALF_EXTENT = 0.55` и масштабируется через `scale =
    half_extents / 0.9`. Модель — `Mat4::from_trs(orientation, center, scale)`, нормальная
@@ -197,10 +205,13 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
 12. **ABI и сетка GPU-частиц.** В `crates/simp-particles/src/gpu.rs` держи Rust-структуры
     в точном соответствии с `gpu/dem.wgsl`; для `GpuParams`, `GpuCollider`, `GridEntry`
     есть статические `assert!` по размеру.
-    - `GpuParams` — 464 байта: пять `vec4<f32>` (80 байт) и `colliders: Collider[8]`
-      (384 байта). `GpuCollider` — 48 байт: `kind` (0 плоскость, 1 сфера, 2 AABB),
-      `primary` (нормаль или центр), `shape` (offset/радиус/полуразмеры). В GPU-путь
+    - `GpuParams` — 592 байта: пять `vec4<f32>` (80 байт) и `colliders: Collider[8]`
+      (512 байт). `GpuCollider` — 64 байта: `kind` (0 плоскость, 1 сфера, 2 AABB, 3 OBB),
+      `primary` (нормаль или центр), `shape` (offset/радиус/полуразмеры), `frame`
+      (кватернион OBB `[x, y, z, w]`, для остальных форм ноль). В GPU-путь
       помещается не больше `MAX_GPU_COLLIDERS = 8`; CPU-путь число не ограничивает.
+      GPU-коллайдеры неподвижны: ветви `compute_forces`/`friction_pass` считают их
+      скорость нулевой. Не выдавай статический OBB за поддержку кинематики на GPU.
     - `GridEntry` в WGSL — **четыре скалярных поля** `next, cell_x, cell_y, cell_z`, всего
       16 байт. Не заменяй их на `vec3<i32>` после `next`: WGSL выровняет `vec3` по 16
       байтам, структура станет 32 байта, буферы разъедутся, сетка начнёт терять контакты.
@@ -244,22 +255,49 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
     пару с другими спящими; быстрый бодрствующий сосед будит через `wake_sleepers`.
     Не заменяй `previous_velocity` или последовательное CPU-трение на «просто скорость
     после шага»: это уже приводило к росту энергии на ударе и потере устойчивости кучи.
-14. **Параметры частиц и критерий готовности.** `ParticleMaterial::DRY_SOIL`: плотность 1600,
+14. **Связь частиц с телами.** `ParticleContactBody` в `simp-particles` — это OBB/плоскость
+    (или другая форма), центр масс, линейная и угловая скорость, обратная масса и
+    column-major мировая обратная инерция. `SurfaceContact.normal` всегда наружу к частице,
+    `SurfaceContact.point` — точка на поверхности тела. Скорость материала в точке:
+    `v + ω × (point − center_of_mass)`. Обратная эффективная масса вдоль направления `d`:
+    `inv_mass + (r × d)^T I⁻¹ (r × d)`; используй её и в нормальной пружине, и в трении.
+    Реакция на нормальную силу — `−n·Fₙ·dt` в точке контакта, момент — `r × J`; реакция на
+    трение — `+Jₜ` в точке контакта. Реакции тела обновляют его временные скорости в том же
+    шаге, чтобы несколько частиц не применяли независимо завышенные импульсы; сумма за шаг
+    возвращается в `DemSolver::body_impulses`/`ParticleBodyImpulse`. Нормальная и касательная
+    реакции частицы и тела обязаны быть равны и противоположны по импульсу и моменту — не
+    применяй импульс к кинематическому/статическому телу (`inverse_mass == 0`).
+    `CoupledWorld::step` — единственный порядок связи: скрипт выставляет позы и скорости
+    кинематических тел на конец шага; из всех rigid-тел строятся `ParticleContactBody`;
+    `ParticleWorld::step_with_bodies`; импульсы применяются к динамическим телам; затем
+    `physics::World::step` решает контакты тел и интегрирует их. Кинематический
+    `RigidBody::kinematic_box` имеет `kinematic = true`, `inv_mass = 0`, `awake = true`:
+    `World::step` не интегрирует его позу, а скрипт обязан задавать позицию, ориентацию,
+    `linear_velocity` и `angular_velocity` до шага. Не заменяй скорость кинематического тела
+    нулём в контактном решателе и не разрешай частицам его двигать. Спящую частицу будит
+    тело с ненулевой скоростью материала в точке контакта; статическая опора — нет.
+    Ориентированные боксы на GPU — только статические (см. пункт 12). `CoupledWorld` и
+    кинематические хелперы остаются в сборке как внутрикрейтовый API, хотя встроенные сцены
+    их пока не вызывают; поэтому `coupling` подключён с `#[allow(dead_code)]`, а
+    `kinematic_box` — с точечным `#[allow(dead_code)]`. Не удаляй эту функциональность
+    вместе с тестами. Экспериментальная сцена с ковшом удалена: отдельных bucket-модулей,
+    тестов, кадров и горячей клавиши нет; не возвращай их без явного запроса.
+15. **Параметры частиц и критерий готовности.** `ParticleMaterial::DRY_SOIL`: плотность 1600,
     stiffness 36 000 Н/м, friction 0.25, restitution 0.12, linear_drag 0.02. Шаг 480 Гц,
     до 16 шагов, `dt` кадра ≤ 0.05 с; шаг 240 Гц с этой жёсткостью непригоден. Демо:
-    GPU 3072 частицы, CPU 1024, радиус 0.065 м, открытый пол `ground(0.0)`. GPU-мир
-    надо создавать с `ParticleMaterial::default()` и выбранной геометрией; после изменения
-    k, трения, радиуса, числа частиц или порогов сна перезапусти:
+    GPU 3072 частицы, CPU 1024, радиус 0.065 м, открытый пол `ground(0.0)`. После изменения
+    k, трения, радиуса, числа частиц, геометрии пола или порогов сна перезапусти:
     - `cargo run --release -p simp-particles --example pile_bench -- 3072 10`;
     - `cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072 12`;
-    - release-тесты с `-- --ignored`.
+    - release-тесты с `-- --ignored`;
+    - тесты связи (`coupling::tests`, `solver::tests` про тела) при изменении контактной модели.
     Оба больших теста требуют: через 6 с все 3072 спят, скорости ноль, `y > 0.05`,
     куча не расплющена. Ориентир на GTX 1070: GPU — все спят к ~5–6 с, высота ~1.4–1.5 м,
-    ~7.65× realtime; CPU 3072 — все спят к ~4 с, высота ~0.75 м, max overlap ~9 мм,
-    ~0.85× realtime; CPU 1024 — ~2.56× realtime. GPU-замер включает три readback в секунду,
+    ~7.4× realtime; CPU 3072 — все спят к ~4 с, высота ~0.75 м, max overlap ~9 мм,
+    ~0.87× realtime; CPU 1024 — ~2.6× realtime. GPU-замер включает три readback в секунду,
     CPU 3072 медленнее реального времени — не называй его real-time. CPU 1024 выбран для
     отзывчивого живого сравнения. Если меняешь число тестов, обнови README/AGENTS.
-15. **Границы, ошибки и безопасность.** Не добавляй ECS, ассет-пайплайн, внешнюю физику,
+16. **Границы, ошибки и безопасность.** Не добавляй ECS, ассет-пайплайн, внешнюю физику,
     UI-фреймворк, логирование, `glam`, `anyhow` и другие библиотеки «на будущее»: для среза
     достаточно текущих зависимостей. Новую зависимость добавляй только при реальной
     необходимости, с обновлением `Cargo.toml` и `Cargo.lock`. Проект полностью safe Rust —
@@ -278,16 +316,14 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
    окна и проверку кадра.
 3. После правок шейдера, пайплайна, GPU-структур, resize, окна, HUD или тайминга обязательно
    запусти приложение и проверь реальный кадр. `cargo test` сам по себе не ловит ошибки
-   валидации wgpu и вёрстки HUD. Для частиц полезно снять кадр до удара (плотное облако
-   3072 частиц) и после остановки (устойчивая куча), проверить клавиши 1/2/3, широкий и
-   портретный resize и выход по Esc. Для изменений DEM-алгоритма также запусти `pile_bench`,
-   `gpu_bench` и release-тесты с `-- --ignored`.
+   валидации wgpu и вёрстки HUD. Для статической кучи полезно снять облако и осевшую кучу.
+   Проверь клавиши 1/2/3, широкий и портретный resize и выход по Esc. Для изменений
+   DEM-алгоритма также запусти `pile_bench`, `gpu_bench` и release-тесты с `-- --ignored`.
 4. Если изменились поведение, команды, структура модулей или ограничения — обнови
    `README.md`, а при необходимости и этот файл. Язык README и этого файла — русский;
    имена в коде и комментарии в исходниках — английские, как в существующем стиле.
-5. Если изменился ожидаемый кадр, обнови `docs/preview.png` (и `docs/falling.png`, если
-   поменялась стартовая сцена) реальными кадрами клиентской области 1280×720. Не рисуй
-   превью вручную.
+5. Если изменился ожидаемый кадр, обнови `docs/preview.png` и `docs/falling.png` реальными
+   кадрами клиентской области 1280×720. Не рисуй превью вручную.
 6. В отчёте перечисли, что реально запускалось, и отдельно — что не проверялось
    (например, Linux/macOS или визуальный запуск в headless-среде).
 
@@ -296,13 +332,13 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
 - [ ] Изменение соответствует запросу; лишних функций и зависимостей нет.
 - [ ] `cargo fmt --all -- --check` проходит.
 - [ ] `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` проходит.
-- [ ] `cargo test --workspace --all-features --locked` проходит (66 обычных тестов).
+- [ ] `cargo test --workspace --all-features --locked` проходит (76 обычных тестов).
 - [ ] `cargo test --release -p simp-particles --all-features --locked -- --ignored` проходит
       (2 больших теста частиц).
 - [ ] `cargo build --release --locked` проходит.
 - [ ] Если затронуты рендер, шейдеры, физика, сцена, HUD, окно или жизненный цикл:
       приложение запущено; проверены заголовок `SIMP Engine v<version>`, фон `#202020`,
-      падение и устойчивая куча частиц по умолчанию, FPS в левом верхнем углу, переключение
-      на CPU-частицы и кубы, resize в широкий и портретный режимы и выход по Esc.
-- [ ] README/AGENTS и `docs/preview.png` (при необходимости `docs/falling.png`) актуальны,
-      если изменилось видимое поведение или структура проекта.
+      GPU-куча по умолчанию (полёт и осевшая куча), FPS в левом верхнем углу, переключение
+      режимов 1/2/3, resize в широкий и портретный режимы и выход по Esc.
+- [ ] README/AGENTS и `docs/preview.png`/`docs/falling.png` актуальны, если изменилось
+      видимое поведение или структура проекта.

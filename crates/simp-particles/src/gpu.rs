@@ -33,8 +33,12 @@ struct GridEntry {
 struct GpuCollider {
     kind: u32,
     _padding: [u32; 3],
+    // Plane: normal in xyz. Sphere or box: centre in xyz.
     primary: [f32; 4],
+    // Plane: offset in x. Sphere: radius in x. Box: half extents in xyz.
     shape: [f32; 4],
+    // OBB: world-from-local rotation quaternion `[x, y, z, w]`.
+    frame: [f32; 4],
 }
 
 #[repr(C)]
@@ -50,8 +54,8 @@ struct GpuParams {
 
 const _: () = {
     assert!(size_of::<GridEntry>() == 16);
-    assert!(size_of::<GpuCollider>() == 48);
-    assert!(size_of::<GpuParams>() == 464);
+    assert!(size_of::<GpuCollider>() == 64);
+    assert!(size_of::<GpuParams>() == 592);
 };
 
 struct GpuPipelines {
@@ -450,6 +454,18 @@ fn gpu_collider(collider: &ParticleCollider) -> GpuCollider {
             shape: [half_extents[0], half_extents[1], half_extents[2], 0.0],
             ..GpuCollider::zeroed()
         },
+        ParticleCollider::Obb(obb) => {
+            let center = obb.center();
+            let half_extents = obb.half_extents();
+            let orientation = obb.orientation();
+            GpuCollider {
+                kind: 3,
+                primary: [center[0], center[1], center[2], 0.0],
+                shape: [half_extents[0], half_extents[1], half_extents[2], 0.0],
+                frame: orientation,
+                ..GpuCollider::zeroed()
+            }
+        }
     }
 }
 
@@ -622,6 +638,42 @@ mod tests {
         assert!(states.iter().all(|particle| particle.position[1] > 0.04));
         assert!(asleep >= 120, "only {asleep} of 128 particles slept");
         assert!(max_speed < 0.2, "pile is still moving: vmax={max_speed}");
+    }
+
+    #[test]
+    fn gpu_static_oriented_box_matches_the_cpu_contact() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU oriented-box test");
+            return;
+        };
+        let material = ParticleMaterial::default();
+        let angle: f32 = 30.0_f32.to_radians();
+        let rotation = [0.0, 0.0, (angle * 0.5).sin(), (angle * 0.5).cos()];
+        let collider = crate::collision::ParticleCollider::obb([0.0; 3], [2.0, 0.1, 2.0], rotation);
+        let local_center = crate::math::rotate_vector(rotation, [0.0, 0.14, 0.0]);
+        let initial = vec![Particle::from_material(local_center, 0.05, &material)];
+        let mut cpu = ParticleWorld::new(initial.clone(), material, vec![collider]);
+        let mut gpu = GpuParticleWorld::new(&device, &queue, &initial, &material, &[collider]);
+        for _ in 0..120 {
+            cpu.step(DEFAULT_STEP_SECONDS);
+            gpu.step(DEFAULT_STEP_SECONDS);
+        }
+
+        let gpu_particles = gpu.read_particles();
+        let cpu_particle = cpu.particles()[0];
+        let gpu_particle = gpu_particles[0];
+        for axis in 0..3 {
+            assert!(
+                (cpu_particle.position[axis] - gpu_particle.position[axis]).abs() < 2.0e-3,
+                "position mismatch on axis {axis}: CPU {:?}, GPU {:?}",
+                cpu_particle.position,
+                gpu_particle.position
+            );
+        }
+        assert!(
+            gpu_particle.position[0] < local_center[0] - 0.02,
+            "the GPU particle did not slide down the oriented box"
+        );
     }
 
     #[test]
