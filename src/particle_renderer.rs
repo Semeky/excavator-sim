@@ -63,10 +63,14 @@ const SOIL_SURFACE_CELL_SIZE: f32 =
 const SOIL_SURFACE_SPLAT_RADIUS: f32 = 0.105;
 const SOIL_SURFACE_TOP_FRACTION: f32 = 0.15;
 const SOIL_SURFACE_MAX_SPEED: f32 = 0.5;
-/// The renderer-only soil skin waits for the clod to come down from its 2 m start. During
-/// the fall and the first moments of breakup some grains are momentarily slow above the
-/// heap; splatting them would draw floating sheet-like spires over the scene.
-const SOIL_SURFACE_SETTLE_SECONDS: f32 = 1.25;
+/// Short start-up guard so the initial rest pose of the airborne clod cannot splat itself a
+/// floating skin. After that the skin follows every newly slowed grain immediately and its
+/// history buffer eases the height in over a few frames instead of popping into place.
+const SOIL_SURFACE_SETTLE_SECONDS: f32 = 0.35;
+/// Temporal response of the renderer-only soil skin (1/s). Rising columns grow faster than
+/// abandoned columns retreat, which lets a collapsing heap stay connected between frames.
+const SOIL_SURFACE_RISE_RATE: f32 = 8.0;
+const SOIL_SURFACE_FALL_RATE: f32 = 2.5;
 const SOIL_SURFACE_VERTEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE * 6;
 
 fn soil_surface_ready(effect_time: f32) -> bool {
@@ -92,6 +96,10 @@ const HYBRID_SEED_FRACTION: f32 = 0.065;
 const HYBRID_MIN_DENSE_NEIGHBORS: u32 = 3;
 /// Extra clod semi-axis in grain radii; overlapping fitted clods read as one bulky mass.
 const HYBRID_CLOD_PADDING: f32 = 0.80;
+/// A dense clod whose member grains average below this speed starts collapsing into the
+/// settled soil bed. The 0.32 s exponential response stays frame-rate independent.
+const HYBRID_SETTLE_SPEED: f32 = 0.95;
+const HYBRID_SETTLE_TIME: f32 = 0.32;
 const HYBRID_SEED_SALT: u32 = 0x68bc_21eb;
 const HYBRID_WORKGROUP_SIZE: u32 = 64;
 /// Impact-debris tuning (renderer-owned crumbs, see `emit_crumbs`/`integrate_crumbs`).
@@ -134,6 +142,8 @@ struct ParticleFrameUniform {
 struct SoilSurfaceParams {
     grid: [f32; 4],
     surface: [f32; 4],
+    /// x = frame delta seconds, y = rise rate, z = retreat rate, w reserved.
+    motion: [f32; 4],
 }
 
 /// Hybrid classification and debris parameters shared with `hybrid_compute.wgsl` (80 bytes).
@@ -143,7 +153,8 @@ struct HybridParamsGpu {
     /// x = claim radius (m, hash cell size), y = 1 / claim radius, z = density radius (m),
     /// w = seed fraction.
     grid: [f32; 4],
-    /// x = minimum dense neighbours, y = clod padding in grain radii, z/w reserved.
+    /// x = minimum dense neighbours, y = clod padding in grain radii, z = settle speed,
+    /// w = settle time constant.
     clods: [f32; 4],
     /// x = hash table size, y = hash mask, z = seed salt, w reserved.
     hash: [u32; 4],
@@ -203,7 +214,7 @@ const _: () = {
     assert!(std::mem::size_of::<ParticleAppearance>() == 16);
     assert!(std::mem::size_of::<DrawIndexedIndirectArgs>() == 20);
     assert!(std::mem::size_of::<DustParticleGpu>() == 64);
-    assert!(std::mem::size_of::<SoilSurfaceParams>() == 32);
+    assert!(std::mem::size_of::<SoilSurfaceParams>() == 48);
     assert!(std::mem::size_of::<HybridParamsGpu>() == 80);
     assert!(std::mem::size_of::<HybridNodeGpu>() == 24);
     assert!(std::mem::size_of::<ClodInstanceGpu>() == 80);
@@ -281,6 +292,7 @@ pub struct ParticleGpuRenderer {
     crumb_integrate_pipeline: wgpu::ComputePipeline,
     soil_surface_params_buffer: wgpu::Buffer,
     soil_surface_params_bind_group: wgpu::BindGroup,
+    soil_surface_settle_pipeline: wgpu::ComputePipeline,
 
     cube_vertex_buffer: wgpu::Buffer,
     cube_index_buffer: wgpu::Buffer,
@@ -307,6 +319,7 @@ pub struct ParticleGpuRenderer {
     dust_state_buffer: wgpu::Buffer,
     soil_surface_heights_buffer: wgpu::Buffer,
     soil_surface_density_buffer: wgpu::Buffer,
+    soil_surface_state_buffer: wgpu::Buffer,
     hybrid_hash_buffer: wgpu::Buffer,
     hybrid_nodes_buffer: wgpu::Buffer,
     clod_instances_buffer: wgpu::Buffer,
@@ -461,15 +474,13 @@ impl ParticleGpuRenderer {
                 storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
                 storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
                 storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
             ],
         );
         let soil_surface_draw_layout = bind_group_layout(
             &device,
             "Soil surface draw storage layout",
-            &[
-                storage_entry(0, wgpu::ShaderStages::VERTEX, true),
-                storage_entry(1, wgpu::ShaderStages::VERTEX, true),
-            ],
+            &[storage_entry(0, wgpu::ShaderStages::VERTEX, true)],
         );
         // Hybrid compute layouts. Every entry point uses at most five storage buffers,
         // which fits the device limits requested by the DEM compute path.
@@ -528,6 +539,7 @@ impl ParticleGpuRenderer {
             &[
                 storage_entry(0, wgpu::ShaderStages::VERTEX, true),
                 storage_entry(1, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(2, wgpu::ShaderStages::VERTEX, true),
             ],
         );
         let billboard_render_layout = bind_group_layout(
@@ -971,6 +983,13 @@ impl ParticleGpuRenderer {
             &soil_surface_compute_shader,
             "splat_surface",
         );
+        let soil_surface_settle_pipeline = compute_pipeline(
+            &device,
+            "Soil surface temporal settle pipeline",
+            &soil_surface_splat_pipeline_layout,
+            &soil_surface_compute_shader,
+            "settle_surface",
+        );
 
         let frame_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Particle frame uniforms"),
@@ -1137,6 +1156,14 @@ impl ParticleGpuRenderer {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         );
+        let soil_surface_state_buffer = create_zero_buffer(
+            &device,
+            "Visual soil-surface smoothed height and coverage history",
+            soil_surface_cells as usize * size_of::<[f32; 4]>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
         let soil_surface_params = SoilSurfaceParams {
             grid: [
                 SOIL_SURFACE_HALF_EXTENT,
@@ -1145,6 +1172,7 @@ impl ParticleGpuRenderer {
                 SOIL_SURFACE_SPLAT_RADIUS,
             ],
             surface: [SOIL_SURFACE_TOP_FRACTION, 0.0, SOIL_SURFACE_MAX_SPEED, 0.0],
+            motion: [0.0, SOIL_SURFACE_RISE_RATE, SOIL_SURFACE_FALL_RATE, 0.0],
         };
         let soil_surface_params_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1163,16 +1191,10 @@ impl ParticleGpuRenderer {
         let soil_surface_draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Soil surface draw bind group"),
             layout: &soil_surface_draw_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: soil_surface_heights_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: soil_surface_density_buffer.as_entire_binding(),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: soil_surface_state_buffer.as_entire_binding(),
+            }],
         });
 
         let hybrid_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1324,6 +1346,7 @@ impl ParticleGpuRenderer {
             crumb_integrate_pipeline,
             soil_surface_params_buffer,
             soil_surface_params_bind_group,
+            soil_surface_settle_pipeline,
             cube_vertex_buffer,
             cube_index_buffer,
             ground_instance_buffer,
@@ -1346,6 +1369,7 @@ impl ParticleGpuRenderer {
             dust_state_buffer,
             soil_surface_heights_buffer,
             soil_surface_density_buffer,
+            soil_surface_state_buffer,
             hybrid_hash_buffer,
             hybrid_nodes_buffer,
             clod_instances_buffer,
@@ -1463,6 +1487,12 @@ impl ParticleGpuRenderer {
                     0.0
                 },
             ],
+            motion: [
+                delta_seconds,
+                SOIL_SURFACE_RISE_RATE,
+                SOIL_SURFACE_FALL_RATE,
+                0.0,
+            ],
         };
         self.queue.write_buffer(
             &self.soil_surface_params_buffer,
@@ -1543,6 +1573,10 @@ impl ParticleGpuRenderer {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: self.soil_surface_density_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.soil_surface_state_buffer.as_entire_binding(),
                     },
                 ],
             });
@@ -1692,6 +1726,10 @@ impl ParticleGpuRenderer {
                     binding: 1,
                     resource: self.clod_list_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.hybrid_nodes_buffer.as_entire_binding(),
+                },
             ],
         });
         let billboard_render_bind_group =
@@ -1728,6 +1766,7 @@ impl ParticleGpuRenderer {
             encoder.clear_buffer(&self.previous_velocity_buffer, 0, None);
             encoder.clear_buffer(&self.crumb_state_buffer, 0, None);
             encoder.clear_buffer(&self.crumb_particles_buffer, 0, None);
+            encoder.clear_buffer(&self.hybrid_nodes_buffer, 0, None);
         }
         // The ring cursor survives between frames; only the per-frame emission budget resets.
         encoder.clear_buffer(&self.dust_state_buffer, 0, Some(size_of::<u32>() as u64));
@@ -1740,6 +1779,9 @@ impl ParticleGpuRenderer {
         );
         encoder.clear_buffer(&self.soil_surface_heights_buffer, 0, None);
         encoder.clear_buffer(&self.soil_surface_density_buffer, 0, None);
+        if resetting || !hybrid_enabled {
+            encoder.clear_buffer(&self.soil_surface_state_buffer, 0, None);
+        }
 
         if particle_count > 0 {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1829,6 +1871,14 @@ impl ParticleGpuRenderer {
                 compute.set_bind_group(0, &self.soil_surface_params_bind_group, &[]);
                 compute.set_bind_group(1, &soil_surface_compute_bind_group, &[]);
                 compute.dispatch_workgroups(particle_workgroups, 1, 1);
+                compute.set_pipeline(&self.soil_surface_settle_pipeline);
+                compute.set_bind_group(0, &self.soil_surface_params_bind_group, &[]);
+                compute.set_bind_group(1, &soil_surface_compute_bind_group, &[]);
+                compute.dispatch_workgroups(
+                    (SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE).div_ceil(CULL_WORKGROUP_SIZE),
+                    1,
+                    1,
+                );
             }
         }
 
@@ -2287,8 +2337,8 @@ fn hybrid_params_for(table_size: usize) -> HybridParamsGpu {
         clods: [
             HYBRID_MIN_DENSE_NEIGHBORS as f32,
             HYBRID_CLOD_PADDING,
-            0.0,
-            0.0,
+            HYBRID_SETTLE_SPEED,
+            HYBRID_SETTLE_TIME,
         ],
         hash: [table_size, table_size - 1, HYBRID_SEED_SALT, 0],
         crumbs: [
@@ -2548,15 +2598,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn soil_surface_waits_for_the_short_settle_delay() {
+    fn soil_surface_starts_before_impact_instead_of_popping_in_later() {
         assert!(!soil_surface_ready(0.0));
         assert!(!soil_surface_ready(SOIL_SURFACE_SETTLE_SECONDS - 0.01));
         assert!(soil_surface_ready(SOIL_SURFACE_SETTLE_SECONDS));
         const {
             assert!(
-                SOIL_SURFACE_SETTLE_SECONDS <= 1.5,
-                "the soil skin should appear soon after impact, not after a multi-second pause"
+                SOIL_SURFACE_SETTLE_SECONDS < 0.64,
+                "the soil skin must already be tracking impact before the clod lands"
             );
+            assert!(SOIL_SURFACE_RISE_RATE > SOIL_SURFACE_FALL_RATE);
         }
     }
 
@@ -2854,6 +2905,8 @@ mod tests {
         assert!((params.grid[1] * params.grid[0] - 1.0).abs() < 1.0e-6);
         assert!(params.grid[3] > 0.0 && params.grid[3] < 1.0);
         assert!(params.clods[0] >= 1.0 && params.clods[1] >= 0.0);
+        assert_eq!(params.clods[2], HYBRID_SETTLE_SPEED);
+        assert_eq!(params.clods[3], HYBRID_SETTLE_TIME);
         assert_eq!(params.hash[0], 16_384);
         assert_eq!(params.hash[1], 16_383);
         assert_ne!(params.hash[2], 0);
@@ -3188,6 +3241,114 @@ mod tests {
         let both_billboards =
             read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer);
         assert!(both_billboards >= sparse_count && both_billboards < total);
+    }
+
+    #[test]
+    fn hybrid_gpu_landed_clods_settle_gradually_with_the_soil_history() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping clod settle test");
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let frame = offscreen_frame(&device, 256, 256);
+        let mut particles = Vec::new();
+        for iz in 0..4u32 {
+            for iy in 0..5u32 {
+                for ix in 0..6u32 {
+                    let index = particles.len() as u32;
+                    particles.push(test_particle_at(
+                        [
+                            -1.0 + ix as f32 * 0.125,
+                            0.065 + iy as f32 * 0.125,
+                            -0.2 + iz as f32 * 0.125,
+                        ],
+                        [0.0; 3],
+                        index,
+                    ));
+                }
+            }
+        }
+
+        renderer.last_particle_count = Some(particles.len());
+        renderer.pending_reset = false;
+        renderer.effect_time = SOIL_SURFACE_SETTLE_SECONDS + 0.05;
+        let render_step = |renderer: &mut ParticleGpuRenderer| {
+            // `render_world` clamps the real frame delta to 50 ms. Backdating the effect clock
+            // makes the test step deterministic without sleeping in wall-clock time.
+            renderer.last_effect_instant =
+                Some(Instant::now() - std::time::Duration::from_millis(50));
+            render_test_frame(
+                &device,
+                &queue,
+                renderer,
+                &particles,
+                &frame,
+                ParticleDisplayMode::Soil,
+            );
+            let nodes: Vec<HybridNodeGpu> =
+                read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+            let state: Vec<[f32; 4]> =
+                read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+            let settle = nodes
+                .iter()
+                .map(|node| f32::from_bits(node.reserved))
+                .fold(0.0_f32, f32::max);
+            let coverage = state.iter().map(|cell| cell[1]).fold(0.0_f32, f32::max);
+            (settle, coverage)
+        };
+
+        let (settle_first, coverage_first) = render_step(&mut renderer);
+        assert!(
+            settle_first > 0.05 && settle_first < 0.5,
+            "clod must begin settling gradually, got {settle_first}"
+        );
+        assert!(
+            coverage_first > 0.05,
+            "smoothed soil history must begin growing during impact"
+        );
+
+        let mut previous_settle = settle_first;
+        let mut last_settle = settle_first;
+        let mut last_coverage = coverage_first;
+        for _ in 0..24 {
+            let (settle, coverage) = render_step(&mut renderer);
+            assert!(
+                settle >= previous_settle - 1.0e-4,
+                "settle progress must not jump backwards while the clod stays at rest"
+            );
+            previous_settle = settle;
+            last_settle = settle;
+            last_coverage = coverage;
+        }
+        assert!(
+            last_settle > 0.85,
+            "a landed motionless clod must collapse into the soil bed, got {last_settle}"
+        );
+        assert!(
+            last_coverage > 0.8,
+            "the smoothed soil skin must cover the settled clod, got {last_coverage}"
+        );
+
+        // A new particle world must not inherit the settled pose or its smoothed heightfield.
+        renderer.reset_effects();
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        let reset_nodes: Vec<HybridNodeGpu> =
+            read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        let reset_state: Vec<[f32; 4]> =
+            read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(reset_nodes
+            .iter()
+            .take(particles.len())
+            .all(|node| node.reserved == 0));
+        assert!(reset_state.iter().all(|cell| cell[1] == 0.0));
     }
 
     #[test]

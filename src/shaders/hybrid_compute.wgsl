@@ -61,7 +61,9 @@ struct HybridParams {
     // x = claim radius (m, also the hash cell size), y = 1 / claim radius,
     // z = density radius (m), w = seed fraction in [0, 1].
     grid: vec4<f32>,
-    // x = minimum dense neighbours, y = clod padding in grain radii, z/w reserved.
+    // x = minimum dense neighbours, y = clod padding in grain radii,
+    // z = mean speed at which a landed clod starts collapsing into the soil bed (m/s),
+    // w = exponential settle/reform time constant in seconds.
     clods: vec4<f32>,
     // x = hash table size (power of two), y = hash mask, z = seed salt, w reserved.
     hash: vec4<u32>,
@@ -78,6 +80,8 @@ struct HybridNode {
     flags: u32,
     seed: u32,
     material: u32,
+    // Settled fraction [0, 1] stored as f32 bits. The value persists between frames so a
+    // landing clod compacts and merges into the ground gradually instead of popping away.
     reserved: u32,
 }
 
@@ -227,6 +231,7 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let mask = params.hash.y;
     let salt = params.hash.z;
     let seed = is_seed_index(index, salt);
+    let previous_node = hybrid_nodes[index];
 
     var density = 0u;
     var best_seed = INVALID;
@@ -284,13 +289,19 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
 
     let appearance = appearances[index];
+    var settle = 0u;
+    if ((flags & (FLAG_DENSE | FLAG_SEED)) == (FLAG_DENSE | FLAG_SEED)) {
+        // Seed indices are stable for a given classification pass, so their previous settle
+        // progress is continuous even while member grains are still rearranging.
+        settle = previous_node.reserved;
+    }
     hybrid_nodes[index] = HybridNode(
         cluster,
         density,
         flags,
         appearance.seed,
         appearance.material,
-        0u,
+        settle,
     );
 }
 
@@ -391,6 +402,7 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
     // fixed-size member array is used, so large clods are fitted without dropping grains.
     var member_count = 0u;
     var sum = vec3<f32>(0.0);
+    var sum_speed = 0.0;
     for (var dz = -1; dz <= 1; dz = dz + 1) {
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
@@ -413,6 +425,7 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
                     if (all(other_cell == cell)) {
                         member_count = member_count + 1u;
                         sum = sum + other_position;
+                        sum_speed = sum_speed + length(particles[other].velocity);
                     }
                 }
             }
@@ -420,10 +433,22 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     if (member_count == 0u) {
         clod_instances[index] = inactive_clod();
+        hybrid_nodes[index].reserved = 0u;
         return;
     }
     let inverse_count = 1.0 / f32(member_count);
     let centroid = sum * inverse_count;
+    // A dense cluster that stops translating or spinning compacts into the heightfield.
+    // The exponential history gives the same result at any frame rate and lets a clod that
+    // is kicked back into motion re-expand before its DEM grains can separate.
+    let settle_speed = max(params.clods.z, 0.05);
+    let mean_speed = sum_speed * inverse_count;
+    let settle_target = 1.0 - smoothstep(settle_speed * 0.30, settle_speed, mean_speed);
+    let settle_dt = clamp(frame.camera_right.w, 0.0, 0.05);
+    let settle_weight = 1.0 - exp(-settle_dt / max(params.clods.w, 0.01));
+    let previous_settle = clamp(bitcast<f32>(hybrid_nodes[index].reserved), 0.0, 1.0);
+    let settle = mix(previous_settle, settle_target, settle_weight);
+    hybrid_nodes[index].reserved = bitcast<u32>(settle);
 
     // Pass 2: symmetric covariance of the members around the centroid.
     var cxx = 0.0;

@@ -30,8 +30,7 @@ struct ParticleFrame {
 }
 
 @group(0) @binding(0) var<uniform> frame: ParticleFrame;
-@group(1) @binding(0) var<storage, read> surface_heights: array<u32>;
-@group(1) @binding(1) var<storage, read> surface_density: array<u32>;
+@group(1) @binding(0) var<storage, read> surface_state: array<vec4<f32>>;
 @group(2) @binding(0) var shadow_map: texture_depth_2d;
 @group(2) @binding(1) var shadow_sampler: sampler_comparison;
 
@@ -43,9 +42,10 @@ struct VertexOutput {
 fn cell_y(cell: vec2<i32>) -> f32 {
     let clamped = clamp(cell, vec2<i32>(0), vec2<i32>(i32(SOIL_GRID_SIZE) - 1));
     let slot = u32(clamped.y) * SOIL_GRID_SIZE + u32(clamped.x);
-    let occupancy = f32(surface_density[slot]);
-    let top = bitcast<f32>(surface_heights[slot]);
-    return mix(-0.015, top, smoothstep(0.6, 1.8, occupancy));
+    let state = surface_state[slot];
+    // `settle_surface` already filtered height and coverage in time. Multiply once more by
+    // the coverage so a zeroed history starts exactly at the flat ground plane.
+    return mix(-0.015, state.x, clamp(state.y, 0.0, 1.0));
 }
 
 fn sample_soil_height(vertex: vec2<u32>) -> f32 {

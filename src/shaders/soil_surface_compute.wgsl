@@ -20,12 +20,18 @@ struct SoilSurfaceParams {
     // x = fraction of particle radius added to the column top, y = particle count,
     // z = maximum grain speed for inclusion, w = 1 once the visual skin is allowed to form.
     surface: vec4<f32>,
+    // x = frame delta seconds, y = rising response (1/s), z = retreat response (1/s),
+    // w reserved.
+    motion: vec4<f32>,
 }
+
+const SURFACE_BASE_HEIGHT: f32 = -0.015;
 
 @group(0) @binding(0) var<uniform> surface_params: SoilSurfaceParams;
 @group(1) @binding(0) var<storage, read> particles: array<Particle>;
 @group(1) @binding(1) var<storage, read_write> surface_heights: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> surface_density: array<atomic<u32>>;
+@group(1) @binding(3) var<storage, read_write> surface_state: array<vec4<f32>>;
 
 @compute @workgroup_size(64)
 fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
@@ -66,4 +72,32 @@ fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
             atomicAdd(&surface_density[slot], 1u);
         }
     }
+}
+
+// The raw splat is rebuilt from live DEM positions every frame. This history pass is what
+// makes the visual bed continuous in time: newly settled columns rise smoothly, and columns
+// uncovered by moving grains retreat instead of snapping flat. Only the renderer reads it.
+@compute @workgroup_size(64)
+fn settle_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let index = invocation.x;
+    if (index >= SOIL_GRID_SIZE * SOIL_GRID_SIZE) {
+        return;
+    }
+    let previous = surface_state[index];
+    let density = f32(surface_density[index]);
+    let target_coverage = smoothstep(0.6, 1.8, density);
+    let raw_height = bitcast<f32>(surface_heights[index]);
+    let target_height = mix(SURFACE_BASE_HEIGHT, raw_height, target_coverage);
+    let dt = clamp(surface_params.motion.x, 0.0, 0.05);
+    let rising = target_coverage >= previous.y || target_height > previous.x;
+    let rate = select(surface_params.motion.z, surface_params.motion.y, rising);
+    let weight = 1.0 - exp(-max(rate, 0.0) * dt);
+    let height = mix(previous.x, target_height, weight);
+    let coverage = mix(previous.y, target_coverage, weight);
+    surface_state[index] = vec4<f32>(
+        height,
+        clamp(coverage, 0.0, 1.0),
+        target_coverage,
+        0.0,
+    );
 }
