@@ -79,6 +79,51 @@ pub(crate) fn rotate_vector_inverse(quaternion: [f32; 4], vector: V3) -> V3 {
     )
 }
 
+/// Hamilton product of two quaternions stored as `[x, y, z, w]`.
+///
+/// `a * b` applies `b` first and then `a`.
+pub(crate) fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let a_axis = [a[0], a[1], a[2]];
+    let b_axis = [b[0], b[1], b[2]];
+    let vector = add(
+        add(scale(b_axis, a[3]), scale(a_axis, b[3])),
+        cross(a_axis, b_axis),
+    );
+    [
+        vector[0],
+        vector[1],
+        vector[2],
+        a[3] * b[3] - dot(a_axis, b_axis),
+    ]
+}
+
+/// Conjugate of a unit quaternion, i.e. the inverse rotation.
+pub(crate) fn quat_conj(quaternion: [f32; 4]) -> [f32; 4] {
+    [
+        -quaternion[0],
+        -quaternion[1],
+        -quaternion[2],
+        quaternion[3],
+    ]
+}
+
+/// Axis-angle logarithm of a unit quaternion as a rotation vector in radians.
+///
+/// The result is continuous near the identity and uses the shortest-arc branch.
+pub(crate) fn quat_log(quaternion: [f32; 4]) -> V3 {
+    let mut vector = [quaternion[0], quaternion[1], quaternion[2]];
+    let mut scalar = quaternion[3];
+    if scalar < 0.0 {
+        vector = scale(vector, -1.0);
+        scalar = -scalar;
+    }
+    let vector_length = length(vector);
+    if vector_length < 1.0e-7 {
+        return scale(vector, 2.0);
+    }
+    scale(vector, 2.0 * vector_length.atan2(scalar) / vector_length)
+}
+
 /// Multiplies a column-major 3x3 matrix by a vector.
 pub(crate) fn matrix_vec(matrix: [[f32; 3]; 3], vector: V3) -> V3 {
     add(

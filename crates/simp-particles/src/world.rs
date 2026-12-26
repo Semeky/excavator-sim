@@ -1,5 +1,6 @@
 //! A CPU particle world: particles, material, static colliders and a reusable DEM solver.
 
+use crate::bond::Bond;
 use crate::collision::{contact_with, ParticleCollider, ParticleContactBody};
 use crate::material::ParticleMaterial;
 use crate::math::length_squared;
@@ -32,6 +33,20 @@ impl ParticleWorld {
         material: ParticleMaterial,
         colliders: Vec<ParticleCollider>,
     ) -> Self {
+        Self::new_with_bonds(particles, Vec::new(), material, colliders)
+    }
+
+    /// Creates a world whose particles start connected by intact cohesive bonds.
+    ///
+    /// The rest pose of every bond is taken from the supplied particles. Use
+    /// [`crate::cohesive_clod`] to build an irregular bonded soil volume, or
+    /// [`crate::create_bonds`] to connect an arbitrary packing.
+    pub fn new_with_bonds(
+        particles: Vec<Particle>,
+        bonds: Vec<Bond>,
+        material: ParticleMaterial,
+        colliders: Vec<ParticleCollider>,
+    ) -> Self {
         material.validate();
         for particle in &particles {
             assert!(
@@ -46,7 +61,7 @@ impl ParticleWorld {
                 "particle velocity must be finite"
             );
         }
-        let solver = DemSolver::new(&particles);
+        let solver = DemSolver::new_with_bonds(&particles, bonds);
         Self {
             particles,
             material,
@@ -86,6 +101,19 @@ impl ParticleWorld {
 
     pub fn solver_mut(&mut self) -> &mut DemSolver {
         &mut self.solver
+    }
+
+    /// Static rest geometry of the cohesive bond network (empty for a loose pile).
+    pub fn bonds(&self) -> &[Bond] {
+        self.solver.bonds()
+    }
+
+    pub fn active_bond_count(&self) -> usize {
+        self.solver.active_bond_count()
+    }
+
+    pub fn broken_bond_count(&self) -> usize {
+        self.solver.broken_bond_count()
     }
 
     /// Advances the simulation by one fixed DEM step.

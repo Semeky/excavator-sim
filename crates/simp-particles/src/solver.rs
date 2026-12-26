@@ -6,10 +6,14 @@
 //! over-correction (and energy injection) that independent simultaneous friction can cause
 //! inside a dense pile. No per-contact history or dynamic contact map is needed.
 
+use crate::bond::{bond_links, Bond, BondStiffness, INVALID_BOND, MAX_BONDS_PER_PARTICLE};
 use crate::collision::{contact_with, ParticleCollider, ParticleContactBody};
 use crate::grid::SpatialGrid;
 use crate::material::ParticleMaterial;
-use crate::math::{add, cross, dot, length, length_squared, matrix_vec, scale, sub, V3, ZERO};
+use crate::math::{
+    add, cross, dot, length, length_squared, matrix_vec, quat_conj, quat_log, quat_mul,
+    rotate_vector, rotate_vector_inverse, scale, sub, V3, ZERO,
+};
 use crate::particle::Particle;
 
 /// Standard gravitational acceleration in m/s².
@@ -67,11 +71,16 @@ pub struct ParticleBodyImpulse {
 pub struct DemSolver {
     grid: SpatialGrid,
     forces: Vec<V3>,
+    bond_torques: Vec<V3>,
     contacts: Vec<ContactConstraint>,
     in_contact: Vec<bool>,
     asleep: Vec<bool>,
     quiet_time: Vec<f32>,
     body_impulses: Vec<ParticleBodyImpulse>,
+    bonds: Vec<Bond>,
+    bond_alive: Vec<bool>,
+    bond_links: Vec<u32>,
+    bond_broken_pending: Vec<u32>,
     gravity: V3,
     last_contact_count: usize,
 }
@@ -79,18 +88,90 @@ pub struct DemSolver {
 impl DemSolver {
     /// Creates the solver and sizes the spatial grid for the given particles.
     pub fn new(particles: &[Particle]) -> Self {
+        Self::new_with_bonds(particles, Vec::new())
+    }
+
+    /// Creates the solver with a set of initially intact cohesive bonds.
+    ///
+    /// Bond rest geometry is interpreted in the particles' current poses. Passing an empty
+    /// list (or using [`Self::new`]) yields the original cohesion-only granular solver.
+    pub fn new_with_bonds(particles: &[Particle], bonds: Vec<Bond>) -> Self {
         let cell_size = required_cell_size(particles);
+        let links = bond_links(particles.len(), &bonds);
+        let alive = vec![true; bonds.len()];
         Self {
             grid: SpatialGrid::new(cell_size, particles.len()),
             forces: vec![ZERO; particles.len()],
+            bond_torques: vec![ZERO; particles.len()],
             contacts: Vec::new(),
             in_contact: vec![false; particles.len()],
             asleep: vec![false; particles.len()],
             quiet_time: vec![0.0; particles.len()],
             body_impulses: Vec::new(),
+            bonds,
+            bond_alive: alive,
+            bond_links: links,
+            bond_broken_pending: Vec::new(),
             gravity: STANDARD_GRAVITY,
             last_contact_count: 0,
         }
+    }
+
+    /// Static rest geometry of every bond, including bonds that have already broken.
+    pub fn bonds(&self) -> &[Bond] {
+        &self.bonds
+    }
+
+    /// Whether bond `index` is still intact.
+    pub fn bond_is_active(&self, index: usize) -> bool {
+        self.bond_alive.get(index).copied().unwrap_or(false)
+    }
+
+    /// Number of intact cohesive bonds.
+    pub fn active_bond_count(&self) -> usize {
+        self.bond_alive.iter().filter(|alive| **alive).count()
+    }
+
+    /// Number of bonds that have failed since the solver was created.
+    pub fn broken_bond_count(&self) -> usize {
+        self.bond_alive.len() - self.active_bond_count()
+    }
+
+    fn has_active_bond(&self, particle_index: usize) -> bool {
+        let base = particle_index * MAX_BONDS_PER_PARTICLE;
+        for slot in 0..MAX_BONDS_PER_PARTICLE {
+            let Some(&link) = self.bond_links.get(base + slot) else {
+                return false;
+            };
+            if link != INVALID_BOND && self.bond_alive[link as usize] {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn bond_neighbours_quiet(&self, particle_index: usize) -> bool {
+        for slot in 0..MAX_BONDS_PER_PARTICLE {
+            let Some(&link) = self
+                .bond_links
+                .get(particle_index * MAX_BONDS_PER_PARTICLE + slot)
+            else {
+                return false;
+            };
+            if link == INVALID_BOND || !self.bond_alive[link as usize] {
+                continue;
+            }
+            let bond = self.bonds[link as usize];
+            let other = if bond.owner as usize == particle_index {
+                bond.other as usize
+            } else {
+                bond.owner as usize
+            };
+            if !self.asleep[other] && self.quiet_time[other] < DEFAULT_SLEEP_TIME {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn gravity(&self) -> V3 {
@@ -192,6 +273,7 @@ impl DemSolver {
         // Fast bodies wake sleeping neighbours. A sleeping particle sees awake particles
         // through the same grid; nothing is removed, so an impact cannot tunnel through.
         let wake_speed = DEFAULT_SLEEP_SPEED * 2.0;
+        let mut woken = Vec::new();
         for index in 0..particles.len() {
             if !self.asleep[index] {
                 continue;
@@ -229,6 +311,31 @@ impl DemSolver {
             if wakes {
                 self.asleep[index] = false;
                 self.quiet_time[index] = 0.0;
+                woken.push(index);
+            }
+        }
+        // A bonded clump is one mechanical body: waking one of its grains wakes every
+        // grain connected to it through intact bonds, so no bond ever pulls on a
+        // sleeping endpoint treated as an immovable support.
+        while let Some(index) = woken.pop() {
+            for slot in 0..MAX_BONDS_PER_PARTICLE {
+                let Some(&link) = self.bond_links.get(index * MAX_BONDS_PER_PARTICLE + slot) else {
+                    break;
+                };
+                if link == INVALID_BOND || !self.bond_alive[link as usize] {
+                    continue;
+                }
+                let bond = self.bonds[link as usize];
+                let other = if bond.owner as usize == index {
+                    bond.other as usize
+                } else {
+                    bond.owner as usize
+                };
+                if self.asleep[other] {
+                    self.asleep[other] = false;
+                    self.quiet_time[other] = 0.0;
+                    woken.push(other);
+                }
             }
         }
 
@@ -240,6 +347,9 @@ impl DemSolver {
                 scale(self.gravity, particles[index].mass)
             }
         }));
+        self.bond_torques.clear();
+        self.bond_torques.resize(particles.len(), ZERO);
+        self.bond_broken_pending.clear();
         self.contacts.clear();
         self.in_contact.clear();
         self.in_contact.resize(particles.len(), false);
@@ -379,6 +489,7 @@ impl DemSolver {
             }
         }
         self.last_contact_count = self.contacts.len();
+        self.accumulate_bond_forces(particles, material);
 
         let air_retention = (-material.linear_drag * dt).exp();
         for (index, (particle, force)) in particles.iter_mut().zip(&self.forces).enumerate() {
@@ -388,6 +499,11 @@ impl DemSolver {
             let acceleration = scale(*force, particle.mass.recip());
             particle.velocity = scale(
                 add(particle.velocity, scale(acceleration, dt)),
+                air_retention,
+            );
+            let angular_acceleration = scale(self.bond_torques[index], particle.inverse_inertia());
+            particle.angular_velocity = scale(
+                add(particle.angular_velocity, scale(angular_acceleration, dt)),
                 air_retention,
             );
         }
@@ -583,6 +699,25 @@ impl DemSolver {
             let quiet_linear = particles[index].speed() < DEFAULT_SLEEP_SPEED;
             let quiet_angular = particles[index].angular_speed() * particles[index].radius
                 < DEFAULT_SLEEP_SPEED * 2.0;
+            if self.has_active_bond(index) {
+                // A bonded clump may be supported through its bond network rather than by
+                // direct contact. All of its members must be quiet for the full sleep time
+                // before the whole cluster freezes together; the saturated timer is kept so
+                // a later grain in this loop sees the same sleep threshold.
+                if quiet_linear && quiet_angular {
+                    self.quiet_time[index] = (self.quiet_time[index] + dt).min(DEFAULT_SLEEP_TIME);
+                    if self.quiet_time[index] >= DEFAULT_SLEEP_TIME
+                        && self.bond_neighbours_quiet(index)
+                    {
+                        self.asleep[index] = true;
+                        particles[index].velocity = ZERO;
+                        particles[index].angular_velocity = ZERO;
+                    }
+                } else {
+                    self.quiet_time[index] = 0.0;
+                }
+                continue;
+            }
             if self.in_contact[index] && quiet_linear && quiet_angular {
                 self.quiet_time[index] += dt;
                 if self.quiet_time[index] >= DEFAULT_SLEEP_TIME {
@@ -595,6 +730,9 @@ impl DemSolver {
                 self.quiet_time[index] = 0.0;
             }
         }
+        for bond_index in self.bond_broken_pending.drain(..) {
+            self.bond_alive[bond_index as usize] = false;
+        }
 
         for (impulse, body) in self.body_impulses.iter_mut().zip(body_work) {
             *impulse = ParticleBodyImpulse {
@@ -602,6 +740,116 @@ impl DemSolver {
                 angular: body.angular_impulse,
                 contact_count: body.contact_count,
             };
+        }
+    }
+
+    /// Adds the elastic-beam forces and moments of all intact bonds to this step's force
+    /// accumulators and flags bonds whose combined stress exceeds the material strength.
+    ///
+    /// The axial spring acts along the current centre-to-centre line. The rotational
+    /// springs describe the change of relative orientation away from the rest configuration
+    /// expressed in the owner's frame: one twist component along the original bond axis and
+    /// two bending components perpendicular to it. Both forces and torques are equal and
+    /// opposite on the two grains.
+    fn accumulate_bond_forces(&mut self, particles: &[Particle], material: &ParticleMaterial) {
+        if self.bonds.is_empty() {
+            return;
+        }
+        if !material.forms_bonds() {
+            for (index, alive) in self.bond_alive.iter().enumerate() {
+                if *alive {
+                    self.bond_broken_pending.push(index as u32);
+                }
+            }
+            return;
+        }
+        for bond_index in 0..self.bonds.len() {
+            if !self.bond_alive[bond_index] {
+                continue;
+            }
+            let bond = self.bonds[bond_index];
+            let owner_index = bond.owner as usize;
+            let other_index = bond.other as usize;
+            let owner_awake = !self.asleep[owner_index];
+            let other_awake = !self.asleep[other_index];
+            if !owner_awake && !other_awake {
+                continue;
+            }
+            let owner = &particles[owner_index];
+            let other = &particles[other_index];
+            let offset = sub(other.position, owner.position);
+            let distance_squared = length_squared(offset);
+            if distance_squared <= 1.0e-20 {
+                continue;
+            }
+            let distance = distance_squared.sqrt();
+            let direction = scale(offset, distance.recip());
+            let stiffness = BondStiffness::new(
+                material,
+                owner.radius,
+                other.radius,
+                owner.mass,
+                other.mass,
+                bond.rest_length,
+            );
+
+            let stretch = distance - bond.rest_length;
+            let relative_velocity = sub(other.velocity, owner.velocity);
+            let axial_velocity = dot(relative_velocity, direction);
+            let tension = stiffness.axial * stretch + stiffness.axial_damping * axial_velocity;
+            let force_on_other = scale(direction, -tension);
+
+            let q_owner = owner.orientation;
+            let relative_orientation = quat_mul(quat_conj(q_owner), other.orientation);
+            let orientation_error = quat_mul(relative_orientation, quat_conj(bond.rest_relative));
+            let rotation_vector_local = quat_log(orientation_error);
+            let axis_local = bond.rest_axis_local();
+            let twist_angle = dot(rotation_vector_local, axis_local);
+            let twist_local = scale(axis_local, twist_angle);
+            let bend_local = sub(rotation_vector_local, twist_local);
+
+            let relative_angular_velocity = sub(other.angular_velocity, owner.angular_velocity);
+            let relative_spin_local = rotate_vector_inverse(q_owner, relative_angular_velocity);
+            let twist_rate = dot(relative_spin_local, axis_local);
+            let twist_velocity_local = scale(axis_local, twist_rate);
+            let bend_velocity_local = sub(relative_spin_local, twist_velocity_local);
+
+            let bend_moment_local = add(
+                scale(bend_local, stiffness.bend),
+                scale(bend_velocity_local, stiffness.bend_damping),
+            );
+            let twist_moment_local = add(
+                scale(twist_local, stiffness.twist),
+                scale(twist_velocity_local, stiffness.twist_damping),
+            );
+            let torque_local = add(bend_moment_local, twist_moment_local);
+            let torque_on_other = scale(rotate_vector(q_owner, torque_local), -1.0);
+
+            let axial_stress = tension / stiffness.area;
+            let bending_stress =
+                length(bend_moment_local) * stiffness.radius / stiffness.second_moment;
+            let shear_stress =
+                length(twist_moment_local) * stiffness.radius / stiffness.polar_moment;
+            if axial_stress + bending_stress > material.bond_tensile_strength
+                || -axial_stress + bending_stress > material.bond_compressive_strength
+                || shear_stress > material.bond_shear_strength
+            {
+                self.bond_broken_pending.push(bond_index as u32);
+            }
+
+            // Like a contact with a sleeping grain, an intact bond to a sleeping endpoint
+            // treats that endpoint as an immovable support for the awake grain. This keeps
+            // partial sleep of a bonded region coherent until the wake cascade reaches it.
+            if other_awake {
+                self.forces[other_index] = add(self.forces[other_index], force_on_other);
+                self.bond_torques[other_index] =
+                    add(self.bond_torques[other_index], torque_on_other);
+            }
+            if owner_awake {
+                self.forces[owner_index] = sub(self.forces[owner_index], force_on_other);
+                self.bond_torques[owner_index] =
+                    sub(self.bond_torques[owner_index], torque_on_other);
+            }
         }
     }
 }
@@ -693,6 +941,8 @@ fn static_normal_force(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bond::create_bonds;
+    use crate::clod::cohesive_clod;
     use crate::collision::ground;
     use crate::world::ParticleWorld;
 
@@ -1005,5 +1255,189 @@ mod tests {
             damped_spin < baseline_spin,
             "rolling resistance did not damp spin: {damped_spin} vs {baseline_spin}"
         );
+    }
+
+    fn test_bond_material() -> ParticleMaterial {
+        ParticleMaterial {
+            linear_drag: 0.0,
+            bond_damping: 0.0,
+            bond_tensile_strength: 1.0e12,
+            bond_compressive_strength: 1.0e12,
+            bond_shear_strength: 1.0e12,
+            ..ParticleMaterial::DRY_SOIL
+        }
+    }
+
+    fn bonded_pair(material: ParticleMaterial, rest: f32) -> ParticleWorld {
+        let half = 0.5 * rest;
+        let particles = vec![
+            Particle::from_material([-half, 0.0, 0.0], 0.065, &material),
+            Particle::from_material([half, 0.0, 0.0], 0.065, &material),
+        ];
+        let bonds = create_bonds(&particles, &material, rest + 0.05);
+        assert_eq!(bonds.len(), 1);
+        let mut world = ParticleWorld::new_with_bonds(particles, bonds, material, Vec::new());
+        world.solver_mut().set_gravity(ZERO);
+        world
+    }
+
+    #[test]
+    fn elastic_bond_pulls_separating_grains_back_and_conserves_momentum() {
+        let material = test_bond_material();
+        let rest = 0.13;
+        let mut world = bonded_pair(material, rest);
+        {
+            let particles = world.particles_mut();
+            particles[0].velocity = [-0.5, 0.0, 0.0];
+            particles[1].velocity = [0.5, 0.0, 0.0];
+        }
+        let dt = 1.0 / 480.0;
+        world.step(dt);
+        world.step(dt);
+        let pulled_back = world.particles()[0].velocity[0];
+        assert!(
+            pulled_back > -0.5 && pulled_back < 0.0,
+            "axial tension did not decelerate the separating grain: {pulled_back}"
+        );
+        for _ in 2..240 {
+            world.step(dt);
+        }
+        let particles = world.particles();
+        let momentum = particles[0].mass * particles[0].velocity[0]
+            + particles[1].mass * particles[1].velocity[0];
+        assert!(
+            momentum.abs() < 1.0e-3,
+            "bond changed pair momentum: {momentum}"
+        );
+        let separation = particles[1].position[0] - particles[0].position[0];
+        assert!(separation >= rest - 1.0e-4);
+        assert!(
+            separation < rest + 0.01,
+            "a stiff bond let the grains separate by {} m instead of staying elastic",
+            separation - rest
+        );
+        assert!(particles[0].angular_speed() < 1.0e-3);
+        assert!(particles[1].angular_speed() < 1.0e-3);
+        assert_eq!(world.active_bond_count(), 1);
+        assert_eq!(world.broken_bond_count(), 0);
+    }
+
+    #[test]
+    fn bond_torque_opposes_relative_spin_without_changing_total_angular_momentum() {
+        let material = ParticleMaterial {
+            bond_damping: 0.2,
+            ..test_bond_material()
+        };
+        let rest = 0.13;
+        let mut world = bonded_pair(material, rest);
+        let inertia = world.particles()[0].inertia();
+        {
+            let particles = world.particles_mut();
+            particles[0].angular_velocity = [0.0, 0.0, -1.0];
+            particles[1].angular_velocity = [0.0, 0.0, 1.0];
+        }
+        world.step(1.0 / 480.0);
+        let particles = world.particles();
+        let relative_spin = particles[1].angular_velocity[2] - particles[0].angular_velocity[2];
+        let total_spin =
+            inertia * (particles[0].angular_velocity[2] + particles[1].angular_velocity[2]);
+        assert!(
+            relative_spin < 2.0 && relative_spin > 0.0,
+            "bending spring did not reduce the relative spin: {relative_spin}"
+        );
+        assert!(
+            total_spin.abs() < 1.0e-3,
+            "equal and opposite bond torques changed total angular momentum: {total_spin}"
+        );
+    }
+
+    #[test]
+    fn bond_breaks_above_material_tension_limit_and_stronger_bond_survives() {
+        let rest = 0.13;
+        let dt = 1.0 / 480.0;
+        let run = |tensile_strength: f32| {
+            let material = ParticleMaterial {
+                bond_tensile_strength: tensile_strength,
+                ..test_bond_material()
+            };
+            let mut world = bonded_pair(material, rest);
+            {
+                let particles = world.particles_mut();
+                particles[0].velocity = [-0.5, 0.0, 0.0];
+                particles[1].velocity = [0.5, 0.0, 0.0];
+            }
+            for _ in 0..240 {
+                world.step(dt);
+            }
+            (
+                world.active_bond_count(),
+                world.broken_bond_count(),
+                world.particles()[1].position[0] - world.particles()[0].position[0],
+            )
+        };
+
+        let (weak_active, weak_broken, weak_separation) = run(20_000.0);
+        assert_eq!(weak_active, 0);
+        assert_eq!(weak_broken, 1);
+        let (strong_active, strong_broken, strong_separation) = run(1.0e12);
+        assert_eq!(strong_active, 1);
+        assert_eq!(strong_broken, 0);
+        assert!(
+            weak_separation > strong_separation + 0.2,
+            "a broken bond should release the grains: weak {weak_separation}, strong {strong_separation}"
+        );
+    }
+
+    #[test]
+    fn bonded_clod_stays_intact_in_flight_breaks_on_impact_and_settles_compact() {
+        let material = ParticleMaterial::DRY_SOIL;
+        let clod = cohesive_clod(384, 0.065, &material, 0.0);
+        let total_bonds = clod.bonds.len();
+        assert!(total_bonds > 1_000);
+        let dt = 1.0 / 480.0;
+        let mut airborne = ParticleWorld::new_with_bonds(
+            clod.particles.clone(),
+            clod.bonds.clone(),
+            material,
+            Vec::new(),
+        );
+        for _ in 0..120 {
+            airborne.step(dt);
+        }
+        assert_eq!(
+            airborne.active_bond_count(),
+            total_bonds,
+            "the clod lost bonds during free flight"
+        );
+        assert!(
+            airborne.diagnostics().max_position[1] > 0.4,
+            "the flight phase did not stay airborne for the test"
+        );
+        let mut world =
+            ParticleWorld::new_with_bonds(clod.particles, clod.bonds, material, vec![ground(0.0)]);
+        for _ in 0..2_880 {
+            world.step(dt);
+        }
+        let active = world.active_bond_count();
+        assert!(
+            active > 0 && active * 2 < total_bonds,
+            "impact should turn most bonds into small fragments: {active} of {total_bonds} remain"
+        );
+        assert_eq!(
+            world.solver().sleeping_count(),
+            384,
+            "the broken, compact heap did not come to rest"
+        );
+        let diagnostics = world.diagnostics();
+        let width = diagnostics.max_position[0] - diagnostics.min_position[0];
+        let depth = diagnostics.max_position[2] - diagnostics.min_position[2];
+        assert!(width > 0.5 && width < 5.0, "unexpected heap width {width}");
+        assert!(depth > 0.5 && depth < 5.0, "unexpected heap depth {depth}");
+        assert!(
+            diagnostics.max_position[1] < 0.7,
+            "heap is too tall: {}",
+            diagnostics.max_position[1]
+        );
+        assert!(world.max_penetration() < 0.02);
     }
 }

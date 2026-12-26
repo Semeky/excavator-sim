@@ -15,21 +15,23 @@
   `simp-particles` не зависит от `wgpu`; feature `gpu` добавляет `wgpu` и compute-путь.
 - Включённые бэкенды `wgpu`: DX12, Metal, Vulkan, GLES и WGSL. `wgpu` подключён
   с `default-features = false`; при изменении списка платформ проверь `Cargo.toml`.
-- Текущий срез: собственный рендерер, DEM-частицы (CPU и GPU compute), PBR-визуализация
-  грунта (четыре материала, GPU-отсечение и LOD, карта теней, пыль), CPU-ядро
-  твёрдых тел, двусторонняя связь частиц с телами, кинематические боксы, фиксированные
-  шаги и FPS-оверлей. Сценария с кинематическими стенками в окне нет: связь,
-  кинематические OBB и подвижные/динамические контактные тела проверяются тестами и
-  доступны через CPU и GPU API. Экспериментальная
+- Текущий срез: собственный рендерер, DEM-частицы (CPU и GPU compute), **связный грунт** —
+  разрушаемые упругие связи между частицами, генерация неровного аморфного комка
+  (`cohesive_clod`), PBR-визуализация грунта (четыре материала, GPU-отсечение и LOD,
+  карта теней, пыль, визуальная корка), CPU-ядро твёрдых тел, двусторонняя связь частиц
+  с телами, кинематические боксы, фиксированные шаги и FPS-оверлей. Сценария с
+  кинематическими стенками в окне нет: связь, кинематические OBB и подвижные/динамические
+  контактные тела проверяются тестами и доступны через CPU и GPU API. Экспериментальная
   сцена с ковшом удалена, клавиша **4** не назначена. ECS, ассет-пайплайна,
   внешней физической библиотеки, UI-фреймворка, звука и сети здесь намеренно нет.
-- 98 обычных тестов и 2 больших `#[ignore]`-теста (CPU 3072 частицы, GPU 12 288 частиц).
+- 110 обычных тестов и 2 больших `#[ignore]`-теста (старые свободные кучи CPU 3072 и
+  GPU 12 288 частиц без связей). Связный грунт проверяют обычные тесты: единичные пары,
+  свободный полёт, удар/сон CPU-комка из 384 частиц и GPU-комка из 512 частиц.
   GPU-тесты создают headless-адаптер, если он есть, и пропускаются без него;
   `cargo test -p simp-particles` без `--features gpu` компилирует только CPU-ядро.
-- Визуально проверено на Windows 11 с release-сборкой на Vulkan (GTX 1070): GPU-куча
-  по умолчанию (материалы, LOD, тени и пыль), CPU-куча, режим твёрдых тел, переключение
-  режимов, resize и Esc. Linux и macOS не проверялись; не заявляй об их проверке без
-  фактического запуска.
+- Визуально проверено на Windows 11 с release-сборкой на Vulkan (GTX 1070): неровный
+  связный комок в полёте, удар/разлёт/пыль, осевшая куча, CPU-режим, переключение режимов
+  и Esc. Linux и macOS не проверялись; не заявляй об их проверке без фактического запуска.
 - CI не настроен: все проверки запускай локально.
 
 ## Команды
@@ -37,13 +39,16 @@
 Выполнять из корня репозитория (примеры для PowerShell, синтаксис Cargo одинаков на всех ОС):
 
 ```powershell
-cargo run --release --locked                                            # приложение, по умолчанию GPU-куча
+cargo run --release --locked                                            # приложение, по умолчанию GPU-комок
 cargo fmt --all -- --check                                              # форматирование
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked                          # 98 обычных тестов
+cargo test --workspace --all-features --locked                          # 110 обычных тестов
 cargo test --release -p simp-particles --all-features --locked -- --ignored
 cargo build --release --locked                                          # release-сборка
-cargo run --release -p simp-particles --example pile_bench -- 3072 10   # CPU DEM
+cargo run --release -p simp-particles --example clod_bench -- 1024 6 dry_soil
+cargo run --release -p simp-particles --features gpu --example gpu_clod_bench -- 2048 6 dry_soil
+# старые свободные кучи (без связей):
+cargo run --release -p simp-particles --example pile_bench -- 3072 10
 cargo run --release -p simp-particles --features gpu --example gpu_bench -- 12288 12
 ```
 
@@ -66,12 +71,12 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | --- | --- |
 | `src/main.rs` | Точка входа: `EventLoop`, `ControlFlow::Poll`, `run_app`, проброс `AppError` в `main`; подключает интеграционный модуль `coupling`. |
 | `src/app.rs` | `SimpApp` и `ApplicationHandler`: окно, клавиши **1/2/3** (кубы / CPU-частицы / GPU-частицы; **4** не назначена), Esc, resize/DPI, окклюзия, два `FixedTimestep`, FPS, `SurfaceError`. Режим по умолчанию — GPU-частицы. Переключение на частицы создаёт сцену заново. |
-| `src/particles.rs` | `ParticleDemo`: выбор CPU/GPU backend, `pour_pile`, статичная земля-`RenderBox`, `ParticleRenderSource` для рендера. GPU-мир лежит в `Box`, чтобы не раздувать enum. |
+| `src/particles.rs` | `ParticleDemo`: выбор CPU/GPU backend, `cohesive_clod` (CPU 1024, GPU 2048 частиц; 5121/10 655 связей), `new_with_bonds`, статичная земля-`RenderBox`, `ParticleRenderSource` для рендера. GPU-мир лежит в `Box`, чтобы не раздувать enum. `GPU_PARTICLE_COUNT=2048` выбран ради того же физического масштаба кучи, что у CPU-режима. |
 | `src/coupling.rs` | Внутрикрейтовые `CoupledWorld` (CPU DEM) и `CoupledGpuWorld` (GPU DEM): строят `ParticleContactBody` из rigid-тел, шагают DEM, применяют `ParticleBodyImpulse` к динамическим телам и затем шагают `physics::World`; интерактивные окна их не вызывают. |
 | `src/sphere.rs` | `sphere_geometry_with`: UV-сфера с настраиваемой тессиляцией для трёх LOD; `rock_geometry`: гранёная икосфера с плоскими нормалями и общей радиальной функцией для трёх LOD. Старые `sphere_geometry` и константы 20×10 оставлены под `cfg(test)`. |
 | `src/scene.rs` | Демо-сцена: `World`, три куба, плоскость, цвета, `Scene::render_boxes()`. Здесь меняют стартовые позы и визуальную палитру. |
 | `src/renderer.rs` | `wgpu`: surface, adapter/device, depth-текстура и её копия для мягкой пыли, пайплайны кубов и HUD. API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов, `render_particles(source, boxes, …)` и `reset_particle_effects()`. Вся визуализация частиц делегирована `ParticleGpuRenderer`; здесь общие `InstanceRaw`/vertex-атрибуты и `box_instances`. |
-| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли и предыдущих скоростей. Дополнительно строит визуальную высотную «корку» грунта: compute splat медленных частиц в сетку 192×192, непрерывный heightfield-пайплайн и буферы высот/плотности. Держит `ParticleFrameUniform` (592 байта), `SoilSurfaceParams` (32), `DustParticleGpu` (64) и статические проверки ABI/indirect-размера. |
+| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли и предыдущих скоростей. Дополнительно строит визуальную высотную «корку» грунта: compute splat медленных частиц в сетку 192×192, непрерывный heightfield-пайплайн и буферы высот/плотности. Держит `ParticleFrameUniform` (592 байта), `SoilSurfaceParams` (32), `DustParticleGpu` (64) и статические проверки ABI/indirect-размера. `SoilSurfaceParams.surface.w` — флаг разрешения корки: включается при `effect_time >= SOIL_SURFACE_SETTLE_SECONDS` (0.75 с), чтобы подброшенный комок в верхней точке не облекался плавающей оболочкой. |
 | `src/particle_visuals.rs` | Чистые данные внешности: `MATERIAL_DEFINITIONS` (sand/soil/gravel/stone, включая силу микрорельефа и вкраплений), `ParticleAppearance`, детерминированные `appearance_for_particle` и `material_for_particle`, `DEFAULT_PARTICLE_LOD`, перевод палитры из sRGB в линейный `ParticleMaterialGpu`. Не импортирует физику, `wgpu` или renderer. |
 | `src/cube.rs` | Процедурный куб: `CubeVertex`, 24 вершины, 36 индексов, плоские нормали, тесты ориентации. |
 | `src/math.rs` | `Vec3`, `Quat`, column-major `Mat4`; `look_at_rh`, `perspective_rh`, `from_trs`, `normal_matrix`. Внешней math-библиотеки нет. |
@@ -92,20 +97,24 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 1228
 | `src/shaders/dust_render.wgsl` | Отдельный WGSL-модуль billboard-пыли: read-only `DustParticle`, камерные оси из `ParticleFrame`, доменно-искажённый двухмасштабный шум силуэта и плотности, направленное тонирование, alpha blending и мягкое пересечение по копии scene depth. Отделён от `dust.wgsl`, потому что vertex-stage не может биндить read-write storage. |
 | `src/shaders/ui.wgsl` | Проход экранных вершин HUD в NDC; цвета уже линейные. |
 | `crates/simp-particles/src/particle.rs` | `Particle` 64 байта: position/radius/velocity/mass @0–28, orientation vec4 @32, angular_velocity @48, clump_seed @60; `Pod/Zeroable`. Кватернион интегрируется из мировой угловой скорости и нормализуется; инерция прокси `0.4·m·r²`, помощь для контактной скорости/энергии. |
-| `crates/simp-particles/src/material.rs` | `SoilMaterial` (алиас `ParticleMaterial`) с density, static/dynamic friction, restitution, cohesion (Па), stiffness, damping (доп. доля ζ), rolling_resistance, drag. Пресеты `SoilPreset::{DrySoil,DrySand,WetSand,Gravel}` и константы `DRY_SOIL/DRY_SAND/WET_SAND/GRAVEL`; `mass_for_radius`, `cohesion_force`, `damping_ratio`, `normal_damping`. |
+| `crates/simp-particles/src/material.rs` | `SoilMaterial` (алиас `ParticleMaterial`) с density, static/dynamic friction, restitution, cohesion (Па), stiffness, damping (доп. доля ζ), rolling_resistance, drag и параметрами связей `bond_modulus`, `bond_tensile_strength`, `bond_compressive_strength`, `bond_shear_strength`, `bond_damping`. Пресеты `SoilPreset::{DrySoil,DrySand,WetSand,Gravel}` и константы `DRY_SOIL/DRY_SAND/WET_SAND/GRAVEL`; `mass_for_radius`, `cohesion_force`, `damping_ratio`, `normal_damping`, `forms_bonds`. |
+| `crates/simp-particles/src/bond.rs` | `Bond` (48 байт: owner/other/flags/reserved, rest_local vec3, rest_length, rest_relative quat), `BondStiffness` (круглое сечение `r_b=0.55·min r`, `A`, `I`, `J`, `k_axial=E·A/L`, `k_bend=E·I/L`, `G=E/(2(1+ν))`, `k_twist=G·J/L`, демпферы из `bond_damping`), `create_bonds` по cutoff, `bond_links` (до `MAX_BONDS_PER_PARTICLE=16`), `bond_between` (общая геометрия для упаковки). Владелец — меньший индекс; `rest_local`/`rest_relative` выражены в локальной системе владельца. |
+| `crates/simp-particles/src/clod.rs` | `SoilClod` и `cohesive_clod(count, radius, material, floor_height)`: FCC 2.045·r → отбор по неровной границе (пропорции 1.8:0.6:1.3, выступы/впадина/волны, headroom 1.20) → джиттер 0.20·d → 5 циклов встряски 0.28·d + релаксация до 2.02·r → поворот, подъём, жёсткое поле скоростей `v_cm+ω×r` с подбросом из зазора 0.03 до вершины 0.18 м → связи по 12 FCC-соседям. Детерминирован; `spin_scale=min((1024/count)^(1/3),1)`. |
 | `crates/simp-particles/src/clump.rs` | `ClumpSphere`, `ClumpShape`, `clump_shape(seed)`, `clump_seed_for_index`; детерминированная 2–4-сферная форма в единичном контактном прокси, общая с WGSL по хэшу (без per-frame буфера). |
 | `crates/simp-particles/src/grid.rs` | `SpatialGrid`: hashed linked cells, `rebuild` O(n), `for_each_neighbor` по 27 ячейкам. Хеш и размер клетки должны совпадать с WGSL. |
 | `crates/simp-particles/src/collision.rs` | `ParticleCollider::{Plane,Sphere,Aabb,Obb}`, `ObbCollider`, `ParticleContactBody`, `SurfaceContact` с точкой контакта, `ground`, `tray_colliders`; нормаль контакта наружу к частице. `ParticleContactBody::point_velocity` и `inverse_effective_mass` учитывают линейную и угловую скорость/инерцию. |
-| `crates/simp-particles/src/solver.rs` | CPU `DemSolver`: нормальная пружина+демпфер, сцепление, статическое/динамическое трение с учётом вращения, rolling resistance, последовательные импульсы, контакты с телами, сон, гравитация. `step_with_bodies` возвращает `ParticleBodyImpulse`; `step` — прежняя обёртка без тел. |
-| `crates/simp-particles/src/world.rs` | CPU `ParticleWorld`, `step_with_bodies`, диагностика, O(n²) `max_penetration` только для тестов/бенчмарка (не вызывай каждый кадр). |
-| `crates/simp-particles/src/gpu.rs` | `GpuParticleWorld`: 4 storage-буфера, 9 compute-пайплайнов, 4 Jacobi-прохода трения, до 8 подвижных/динамических тел, `read_body_impulses` и остальные readback-методы. |
-| `crates/simp-particles/src/gpu/dem.wgsl` | Все compute entry points DEM. ABI `GpuParams` 1888 байт (шапка 96 + 8 `Collider` по 64 + 8 `Body` по 160), `GridEntry` 16, `Collider` 64, `Body` 160, `ForceRecord` 48. `Collider.kind = 3` — OBB с кватернионом в `frame`. Учитывает ориентацию/спин, сцепление и rolling resistance; Jacobi-проходы делят нормальный импульс с релаксацией. |
+| `crates/simp-particles/src/solver.rs` | CPU `DemSolver`: нормальная пружина+демпфер, сцепление, статическое/динамическое трение с учётом вращения, rolling resistance, последовательные импульсы, контакты с телами, сон, гравитация. Связи: `accumulate_bond_forces` — осевая пружина/демпфер вдоль линии центров + изгиб/кручение из `quat_log(q_owner⁻¹q_other·rest_rel⁻¹)`; моменты в `bond_torques`; порог по σ_n±σ_b, τ_t; `bond_broken_pending` удаляется после интеграции позиций; `has_active_bond`, `bond_neighbours_quiet`, пробуждение связного кластера BFS, связи со спящим концом — равные/противоположные только для бодрствующего. Публично: `new_with_bonds`, `bonds`, `bond_is_active`, `active_bond_count`, `broken_bond_count`. `step_with_bodies` возвращает `ParticleBodyImpulse`; `step` — обёртка без тел. |
+| `crates/simp-particles/src/world.rs` | CPU `ParticleWorld`, `new_with_bonds`, `step_with_bodies`, прокси `bonds`, `active_bond_count`, `broken_bond_count`, диагностика, O(n²) `max_penetration` только для тестов/бенчмарка (не вызывай каждый кадр). |
+| `crates/simp-particles/src/gpu.rs` | `GpuParticleWorld`: 5 storage-буферов на стадию (`particles`, `force_records`, `grid_entries`, `state`, read-only `bonds`) + uniform `params`; 12 compute-пайплайнов (добавлены `bond_forces`, `bond_sleep`, `retire_bonds`), 4 Jacobi-прохода трения, до 8 тел, `read_body_impulses`. `new_with_bonds(device,queue,particles,bonds,material,colliders)`; `compute_device_limits(adapter)` поднимает `max_storage_buffers_per_shader_stage` до 5 для всех мест создания device (Renderer, particle_renderer tests, coupling tests, gpu tests, gpu_bench). Диагностика связей: `bond_count`, `read_bond_flags`, `active_bond_count`, `broken_bond_count`; `bond_buffer()` — read-only storage. `bond_links` кладёт N×16 u32-ссылок в state после флагов. |
+| `crates/simp-particles/src/gpu/dem.wgsl` | Все compute entry points DEM. ABI `GpuParams` 1920 байт (шапка 96 + 8 `Collider` по 64 + 8 `Body` по 160 + `bond_material: vec4<f32>` @1888 + `bonds: vec4<u32>` @1904), `GridEntry` 16, `Collider` 64, `Body` 160, `Bond` 48 (owner, other, flags, reserved, rest_local vec3@16, rest_length@28, rest_relative vec4@32), `ForceRecord` 48. `material_extra.w = bond_damping`; `bonds.x = bond_count`. `Collider.kind = 3` — OBB. Новая логика: `quat_mul/conj/log`, `has_active_bond`; `bond_forces` (до присоединения к `force_records`, обе стороны читают общие `bonds[link]`; флаг бит0 жив, бит1 «помечена к удалению»; `atomicOr(flag,2)` при превышении прочности); `integrate_velocities` добавляет `force_records.angular * inv_inertia * dt`; `integrate_positions` для связного зерна обновляет quiet timer вместо обычного засыпания; `bond_sleep` засыпает зерно, если свой таймер и таймеры всех живых соседей ≥ `sleep_time` (спящий сосед пропускается), спящая сторона связи служит статической опорой для бодрствующей в `bond_forces`; `retire_bonds` снимает бит0 у флагов `flag&3==3`. `integrate_orientation` обязан интегрировать **мировую** ω слева (как CPU); правое умножение ломает связную модель. `wake_sleepers` не будит связное зерно только потому, что сосед бодрствует — иначе частичный сон вызывает churn. |
 | `crates/simp-particles/examples/pile_bench.rs` | Headless CPU-бенчмарк и метрики кучи (по умолчанию 3072 частицы, 10 с, открытый пол). |
-| `crates/simp-particles/examples/gpu_bench.rs` | Headless GPU-бенчмарк (по умолчанию 12 288 частиц, 12 с), проверяет конечность состояний; требует feature `gpu`. |
+| `crates/simp-particles/examples/clod_bench.rs` | Headless CPU-бенчмарк связного комка: `[count] [seconds] [dry_soil|dry_sand|wet_sand|gravel]`, по умолчанию 1024/6 с/dry_soil; печатает энергию, скорости, контакты, живые/оборванные связи, сон, границы, размеры связных кластеров. |
+| `crates/simp-particles/examples/gpu_clod_bench.rs` | Headless GPU-бенчмарк связного комка (feature `gpu`): те же аргументы, по умолчанию 2048/6 с/dry_soil; печатает x/y/z-границы, живые/оборванные связи, сон; периодически читает частицы и флаги. |
+| `crates/simp-particles/examples/gpu_bench.rs` | Прежний headless GPU-бенчмарк свободного `pour_pile` (12 288 частиц, 12 с); требует feature `gpu`. |
 | `README.md` | Пользовательская документация: запуск, физика, рендер, параметры, ручные проверки. Обновляй при изменении поведения. |
-| `docs/preview.png` | Реальный кадр 1280×720: GPU-куча из 12 288 частиц после оседания. |
-| `docs/falling.png` | Реальный кадр 1280×720: облако из 12 288 частиц перед падением. |
-| `docs/dust.png` | Реальный кадр 1280×720: удар, пыль, тени и FPS во время столкновения. |
+| `docs/preview.png` | Реальный кадр 1280×720: осевшая GPU-куча из 2048 частиц и мелких связных комков после удара. |
+| `docs/falling.png` | Реальный кадр 1280×720: связный неровный комок (2048 частиц) в полёте. |
+| `docs/dust.png` | Реальный кадр 1280×720: удар, пыль, разлёт и отделившиеся частицы. |
 
 Направление зависимостей: `main -> app`; `app -> {particles, scene, renderer, hud, physics(timestep)}`;
 `particles -> {simp-particles, scene::RenderBox, renderer-wgpu-types}`;
@@ -257,11 +266,13 @@ CPU-путь остаётся эталоном и не ограничен чис
 12. **ABI и сетка GPU-частиц.** В `crates/simp-particles/src/gpu.rs` держи Rust-структуры
     в точном соответствии с `gpu/dem.wgsl`; для `GpuParams`, `GpuCollider`, `GpuBody`,
     `GridEntry` есть статические `assert!` по размеру и смещению.
-    - `GpuParams` — 1888 байт: шесть `vec4<f32>` (96 байт: gravity_dt, grid, counts,
+    - `GpuParams` — 1920 байт: шесть `vec4<f32>` (96 байт: gravity_dt, grid, counts,
       material, sleep, material_extra), `colliders: Collider[8]` (512 байт, offset 96)
-      и `bodies: Body[8]` (1280 байт, offset 608). `material = [stiffness, μ_s, μ_d, ζ]`;
-      `material_extra = [cohesion Pa, rolling resistance, linear drag, 0]`; `grid.z/w`
-      свободны. `GpuCollider` — 64 байта: `kind`
+      и `bodies: Body[8]` (1280 байт, offset 608), затем `bond_material: vec4<f32>` @1888
+      (`[bond_modulus, tensile, compressive, shear]`) и `bonds: vec4<u32>` @1904
+      (`x = bond_count`). `material = [stiffness, μ_s, μ_d, ζ]`;
+      `material_extra = [cohesion Pa, rolling resistance, linear drag, bond_damping]`;
+      `grid.z/w` свободны. `GpuCollider` — 64 байта: `kind`
       (0 плоскость, 1 сфера, 2 AABB, 3 OBB), `primary` (нормаль или центр), `shape`
       (offset/радиус/полуразмеры), `frame` (кватернион OBB `[x, y, z, w]`, для остальных
       форм ноль). В GPU-путь помещается не больше `MAX_GPU_COLLIDERS = 8` статических
@@ -287,7 +298,13 @@ CPU-путь остаётся эталоном и не ограничен чис
       шага. Не перезаписывай её.
     - `state: array<atomic<u32>>`: сначала `table_size` слотов голов (битовые шаблоны
       `i32`, пустая голова — `-1`/`0xffffffff`), затем `N` флагов сна, затем `N` таймеров
-      покоя, хранимых как биты `f32`, затем `MAX_GPU_BODIES * 16` слов импульсов тел.
+      покоя, хранимых как биты `f32`, затем `MAX_GPU_BODIES * 16 = 128` слов импульсов тел,
+      затем `bond_count` атомарных флагов связей (бит0 — жива, бит1 — помечена к удалению),
+      затем `N * MAX_BONDS_PER_PARTICLE` (`N*16`) слов таблицы ссылок: u32-индекс связи или
+      `INVALID_BOND = u32::MAX`. `bond_active_base() = table_size + 2*N + 128`,
+      `bond_link_base() = bond_active_base() + bond_count`; `bond_links` в Rust обязан
+      совпадать с этим порядком. `read_bond_flags` читает `bond_count` слов с
+      `bond_active_base()`.
       Пути: `[0, table_size)` головы, `table_size + i` сон,
       `table_size + N + i` таймер, `body_state_base(i) = table_size + 2*N + i*16`.
       В блоке тела: `normal_linear = 0..2`, `normal_angular = 3..5`,
@@ -297,10 +314,13 @@ CPU-путь остаётся эталоном и не ограничен чис
       `clear_grid` очищает только головы, `clear_body_state` — блоки тел. Не смещай
       границы: `read_sleep_flags` читает префикс `table_size + 2*N`.
     - Compute bind group: 0 `particles` RW, 1 `force_records` RW, 2 `grid_entries` RW,
-      3 `state` RW atomic, 4 `params` uniform (в текущем WGSL — binding 4; статические
-      коллайдеры и тела внутри `params`). Это ровно **4 storage-buffer**, потому что
-      `Renderer`/`gpu_bench`/GPU-тесты запрашивают `downlevel_defaults` с лимитом 4.
-      Добавляя storage-буфер, сначала подними лимит во всех трёх местах и проверь адаптеры.
+      3 `state` RW atomic, 4 `params` uniform, 5 `bonds` read-only storage (48-байтный `Bond`).
+      Это **5 storage-buffer** на стадию (`REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE`);
+      `downlevel_defaults` даёт 4, поэтому device limits везде запрашиваются через
+      `simp_particles::gpu::compute_device_limits(&adapter)` (Renderer, particle_renderer
+      tests, coupling tests, gpu.rs tests, gpu_bench). Если добавляешь ещё буфер — подними
+      лимит там же и проверь адаптер. `bond_material`/`bonds` — хвост `GpuParams`, Rust
+      `assert!` проверяет 1888/1904/1920.
     - `table_size = next_power_of_two(max(4*N, 64))`, размер клетки
       `max(2 * max_radius * 1.001, 0.01)`. `cell_hash` в `grid.rs` и `dem.wgsl` обязан
       совпадать побитово. При обходе 27 ячеек сравнивай `entry_cell == probe_cell`, а не
@@ -333,7 +353,11 @@ CPU-путь остаётся эталоном и не ограничен чис
     превысили бы предел Кулона в два раза; дельты тоже умножаются на релаксацию. Нельзя
     писать скорость соседа из `friction_pass`: это гонка между workgroup. Явный GPU-порядок:
     `clear_grid → clear_body_state → build_grid → wake_sleepers → compute_forces →
-    integrate_velocities → (friction_pass → apply_friction) × 4 → integrate_positions`.
+    bond_forces → integrate_velocities → (friction_pass → apply_friction) × 4 →
+    integrate_positions → bond_sleep → retire_bonds`. `bond_forces` добавляет силы/моменты
+    в `force_records[index]` (поле `angular.xyz` до первого `friction_pass` хранит момент
+    связей; `integrate_velocities` обязан его применить), `retire_bonds` снимает бит0 у
+    `flag&3==3`; `bond_sleep` идёт после обновления таймеров в `integrate_positions`.
     Для тел `compute_forces` использует скорость материала на начало шага
     (`body_point_velocity`), накапливает нормальные реакции в `normal_*`-слова и считает
     `contact_count`. `friction_pass` использует `body_post_normal_point_velocity` —
@@ -389,24 +413,32 @@ CPU-путь остаётся эталоном и не ограничен чис
 15. **Параметры частиц и критерий готовности.** `SoilMaterial::DRY_SOIL` (алиас
     `ParticleMaterial`): density 1600, static_friction 0.55, dynamic_friction 0.38,
     restitution 0.10, cohesion 120 Па, stiffness 36 000 Н/м, damping 0.04,
-    rolling_resistance 0.18, linear_drag 0.02. Пресеты: `DRY_SAND`, `WET_SAND`, `GRAVEL`
-    (`SoilPreset::ALL`); плотность/сцепление/трение/жёсткость и ζ различаются, визуальная
-    палитра от них не зависит. Шаг 480 Гц,
-    до 16 шагов, `dt` кадра ≤ 0.05 с; шаг 240 Гц с этой жёсткостью непригоден. Демо:
-    GPU 12 288 частиц, CPU 1024, радиус 0.065 м, открытый пол `ground(0.0)`. После изменения
-    k, трения, радиуса, числа частиц, геометрии пола или порогов сна перезапусти:
-    - `cargo run --release -p simp-particles --example pile_bench -- 3072 10`;
-    - `cargo run --release -p simp-particles --features gpu --example gpu_bench -- 12288 12`;
-    - release-тесты с `-- --ignored`;
+    rolling_resistance 0.18, linear_drag 0.02, `bond_modulus` 2.0e6 Па,
+    `bond_tensile_strength` 50 000 Па, `bond_compressive_strength` 200 000 Па,
+    `bond_shear_strength` 25 000 Па, `bond_damping` 0.30. Пресеты: `DRY_SAND`
+    (0.35 МПа, 8/30/4 кПа, 0.25), `WET_SAND` (2.0 МПа, 90/360/45 кПа, 0.30), `GRAVEL`
+    (связей нет, `forms_bonds()==false`) — `SoilPreset::ALL`; плотность/сцепление/трение/
+    жёсткость/ζ и прочность связей различаются, визуальная палитра от них не зависит.
+    Шаг 480 Гц, до 16 шагов, `dt` кадра ≤ 0.05 с; шаг 240 Гц с этой жёсткостью непригоден.
+    Демо: **GPU 2048 частиц (10 655 связей), CPU 1024 (5121 связь)**, радиус 0.065 м,
+    открытый пол `ground(0.0)`, `DRY_SOIL`. 2048 выбран потому, что 12 288-й комок того же
+    радиуса в 12 раз тяжелее и его обломки разлетаются вне кучи; не возвращай 12k в демо
+    без пересмотра масштаба/энергии/материала. После изменения k, трения, радиуса, числа
+    частиц/связей, геометрии/подброса комка, модуля/прочности связей или порогов сна
+    перезапусти:
+    - `cargo run --release -p simp-particles --example clod_bench -- 1024 6 dry_soil`;
+    - `cargo run --release -p simp-particles --features gpu --example gpu_clod_bench -- 2048 6 dry_soil`;
+    - `cargo test --workspace --all-features --locked` (включая CPU/GPU-тесты связного удара);
+    - `cargo test --release -p simp-particles --all-features --locked -- --ignored`;
+    - прежние `pile_bench`/`gpu_bench -- 12288 12` — только для свободной кучи без связей;
     - тесты связи (`coupling::tests`, `solver::tests` про тела) при изменении контактной модели.
-    Оба больших теста требуют: через 6 с все частицы спят (CPU 3072, GPU 12 288), скорости
-    ноль, куча не расплющена. CPU-тест дополнительно проверяет max penetration < 0.02 и
-    `y > 0.05`, GPU-тест — `y > 0.04` (мягкая сфера радиуса 0.065 проседает чуть ниже
-    номинального центра). После перехода на клампы/спин/сцепление ориентиры нужно
-    перемерить: актуальные числа — в README, не переноси старые значения. GPU-замер
-    включает три readback в секунду,
-    CPU 3072 медленнее реального времени — не называй его real-time. CPU 1024 выбран для
-    отзывчивого живого сравнения. Если меняешь число тестов, обнови README/AGENTS.
+    Два больших `#[ignore]`-теста по-прежнему требуют: через 6 с все частицы свободной кучи
+    спят (CPU 3072, GPU 12 288), скорости ноль, куча не расплющена; CPU-тест проверяет max
+    penetration < 0.02 и `y > 0.05`, GPU-тест — `y > 0.04`. Ориентиры связного комка в
+    README: GPU 4.97× realtime (1.208 с на 6 с, все спят к 4 с, живых связей 1059 из 10655),
+    CPU 2.30× realtime (2.607 с на 6 с, все спят к 6 с, живых связей 719 из 5121). GPU-замер
+    включает периодические readback-и; CPU 3072 не real-time. Если меняешь число тестов,
+    обнови README/AGENTS.
 16. **Границы, ошибки и безопасность.** Не добавляй ECS, ассет-пайплайн, внешнюю физику,
     UI-фреймворк, логирование, `glam`, `anyhow` и другие библиотеки «на будущее»: для среза
     достаточно текущих зависимостей. Новую зависимость добавляй только при реальной
@@ -438,6 +470,13 @@ CPU-путь остаётся эталоном и не ограничен чис
       half-extent 4.6 м, splat только частиц со скоростью <0.5, occupancy порог
       smoothstep(0.6,1.8); `SOIL_SURFACE_TOP_FRACTION=0.15`, параметры в
       `SoilSurfaceParams`, высоты/occupancy очищаются каждый кадр, `clear` идёт до compute.
+      `SoilSurfaceParams.surface.w` — 0/1-флаг: `splat_surface` сразу выходит, пока
+      `renderer.effect_time < SOIL_SURFACE_SETTLE_SECONDS` (0.75 с после reset). Это
+      защищает подброшенный связный комок от «оболочки» в верхней точке траектории
+      (он на миг медленный, но ещё в воздухе); тест
+      `visual_soil_surface_is_populated_by_slow_settled_grains` выставляет
+      `last_particle_count`, `pending_reset=false` и `effect_time` вручную. Не убирай
+      задержку, не добавив другой способ отличать осевшую кучу от летящего комка.
       Не добавляй корке физический контакт и не считай её поверхностью DEM. Цвета,
       roughness/metallic, `relief_strength`
       и `speckle_strength` задаются только в `particle_visuals.rs` и передаются через
@@ -495,6 +534,62 @@ CPU-путь остаётся эталоном и не ограничен чис
       `particle_visuals::tests`, `sphere::tests`, `math::tests`; они не заменяют запуск окна
       на Vulkan/DX12, потому что naga-валидация и wgpu-пайплайны проверяются только там.
 
+18. **Связный грунт: инварианты модели.** Связи — не визуальный эффект и не трение: это отдельные
+    упругие балки, живущие в `bond.rs`/`solver.rs`/`dem.wgsl`; `ParticleGpuRenderer` их не читает.
+    - **Обе стороны одинаковы.** В `bond_forces`/`accumulate_bond_forces` всегда читай *общие*
+      `bonds[link]` (owner/other, rest_local, rest_length, rest_relative), а не локальные копии;
+      сила на `other` = `-direction*N`, на `owner` = противоположная; момент на `other` =
+      `-R(q_owner)·(M+T)`, на `owner` — противоположный. Не применяй силу только к одному концу
+      (кроме случая, когда второй конец спит: тогда это неподвижная опора, см. ниже).
+      `rest_local` и `rest_relative` вычислены в системе владельца; `q_rel=q_owner⁻¹q_other`,
+      `q_err=q_rel·q_rest⁻¹`, `θ=quat_log(q_err)`; разложение на кручение вдоль
+      `rest_local/rest_length` и изгиб. Ошибка знака/порядка кватернионов не «подкручивает» —
+      она раскачивает покоящийся комок.
+    - **Порог.** `σ_n=N/A`, `σ_b=|M_b|·r_b/I`, `τ_t=|T_t|·r_b/J`; разрыв при
+      `σ_n+σ_b>bond_tensile_strength`, `-σ_n+σ_b>bond_compressive_strength` или
+      `τ_t>bond_shear_strength`. Порог один на обе стороны (детерминированные различия
+      прочности связей не добавлять без обновления модели и тестов). Битый/неактивный
+      `Bond` удаляется навсегда; `flags` зарезервирован под типы связей, не прочность.
+    - **Сначала пометь, потом удаляй.** На CPU `bond_broken_pending` разбирается после
+      интегрирования позиций; на GPU `bond_forces` ставит бит1 через `atomicOr`, а
+      `retire_bonds` снимает бит0 у `flag&3==3`. Не удаляй связь до того, как второй конец
+      получит последний сбалансированный импульс (иначе суммарный импульс пары меняется).
+    - **Покой и свободный полёт.** Покоящаяся связная сеть не должна самовозбуждаться:
+      равномерное поступательное движение и жёсткое вращение не меняют длины/относительные
+      ориентации, а ошибки округления не должны расти. Проверка — тест
+      `bonded_clod_stays_intact_in_flight...` (сначала `airborne` без пола, 0.25 с) и
+      `gpu_bonded_clod_free_flight_matches_the_cpu_reference`. При изменении `bond_modulus`
+      помни: FCC-сеть с z≈12 теряет устойчивость при явном шаге 480 Гц около `E>2.2–2.3 МПа`
+      (растёт высокочастотная осевая мода; тест с нулевыми скоростями её не ловит — нужен
+      тест с ненулевой скоростью/полётом). `DRY_SOIL`/`WET_SAND` держим на 2.0 МПа.
+    - **Сон связного грунта.** Пока у зерна есть живая связь, обычное `in_contact`-условие
+      для него недостаточно: CPU копит покой при тихой скорости/вращении и проверяет
+      `bond_neighbours_quiet`, GPU обновляет таймер в `integrate_positions`, а `bond_sleep`
+      засыпает зерно после порога, когда таймеры его и живых соседей достигли порога (спящий
+      сосед пропускается). Спящий конец связи — неподвижная опора для бодрствующего (равные
+      силы только к бодрствующему концу, как у контактного сна); не убирай это, иначе
+      частичный сон теряет связи или взрывается. Не добавляй в `wake_sleepers` правило
+      «будить, если любой связанный сосед бодрствует»: это вызывает churn частично спящих
+      комков; пробуждение связного кластера на CPU идёт BFS от реально разбуженного зерна,
+      на GPU — по мере распространения скорости/контактов. После `retire_bonds` живых связей
+      нет — работает обычный сон.
+    - **Генерация.** `cohesive_clod` детерминирован, количество частиц точно `count`, все
+      пары не перекрываются (тест 900), сеть связей связна, средняя степень >8, средняя
+      длина связи в диапазоне 2r..2.6r, углы/длины хранятся в `Bond`. FCC-решётка не должна
+      проявляться в кадре: не уменьшай без причины `LATTICE_JITTER` (0.20) и `MELT_CYCLES`
+      (5) и не отключай `relax_overlaps`; связность после обрезки проверяет `lattice_bonds`.
+      `CANDIDATE_HEADROOM=1.20` — меняешь пропорции/порции, перепроверь тесты
+      `clod_is_deterministic_irregular_and_packed`, `cohesionless_gravel...` (гравий обязан
+      иметь ту же форму без связей). `GPU_PARTICLE_COUNT` в `src/particles.rs` = 2048:
+      одинаковый радиус 0.065, но 12 288 дают недопустимый разброс обломков; менять только
+      вместе с повторной калибровкой материала и бенчмарками.
+    - **Совместимость путей.** `Bond` — 48 байт, `MAX_BONDS_PER_PARTICLE=16`,
+      `INVALID_BOND=u32::MAX`. `bond_links` должен быть одинаков для CPU и GPU; все
+      `bonds`, `bond_active_count`, `broken_bond_count`, `read_bond_flags` (readback) — только
+      диагностика. Новые поля в `Particle` не добавляй: рендер и все WGSL читают 64-байтную
+      структуру. Для собственной упаковки используй `create_bonds` (cutoff) и сразу проверь
+      лимит 16 связей на частицу (паника с понятным сообщением).
+
 ## Рабочий процесс
 
 1. Прочитай README и затрагиваемые модули; изменения делай минимальные и по задаче.
@@ -510,8 +605,11 @@ CPU-путь остаётся эталоном и не ограничен чис
    Для renderer-изменений дополнительно сними кадр во время удара (пыль и тени) и проверь
    отсутствие `wgpu` validation error в stderr; FPS оценивай по одиночному снимку, а не по
    серии `PrintWindow` подряд. Проверь клавиши 1/2/3, широкий и портретный resize и выход
-   по Esc. Для изменений DEM-алгоритма также запусти `pile_bench`, `gpu_bench` и
-   release-тесты с `-- --ignored`.
+   по Esc. Для изменений DEM-алгоритма также запусти `clod_bench` (1024 6 dry_soil),
+   `gpu_clod_bench` (2048 6 dry_soil), `pile_bench`, `gpu_bench` и release-тесты с
+   `-- --ignored`; для правок связей/генерации комка — обычные CPU/GPU-тесты связного
+   полёта и удара. Сравнивай `dry_soil`, `wet_sand`, `dry_sand` и `gravel`: сильнее
+   связанный материал должен оставлять больше связей и более крупные комки.
 4. Если изменились поведение, команды, структура модулей или ограничения — обнови
    `README.md`, а при необходимости и этот файл. Язык README и этого файла — русский;
    имена в коде и комментарии в исходниках — английские, как в существующем стиле.
@@ -525,14 +623,15 @@ CPU-путь остаётся эталоном и не ограничен чис
 - [ ] Изменение соответствует запросу; лишних функций и зависимостей нет.
 - [ ] `cargo fmt --all -- --check` проходит.
 - [ ] `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` проходит.
-- [ ] `cargo test --workspace --all-features --locked` проходит (98 обычных тестов).
+- [ ] `cargo test --workspace --all-features --locked` проходит (110 обычных тестов).
 - [ ] `cargo test --release -p simp-particles --all-features --locked -- --ignored` проходит
       (2 больших теста частиц).
 - [ ] `cargo build --release --locked` проходит.
 - [ ] Если затронуты рендер, шейдеры, физика, сцена, HUD, окно или жизненный цикл:
       приложение запущено; проверены заголовок `SIMP Engine v<version>`, фон `#202020`,
-      GPU-куча по умолчанию (полёт и осевшая куча), FPS в левом верхнем углу, переключение
-      режимов 1/2/3, resize в широкий и портретный режимы и выход по Esc; для частиц также
-      видны материалы, LOD, тени и пыль во время удара, а stderr не содержит ошибок валидации.
+      GPU-комок по умолчанию (неровный связный объём в полёте, удар/разлёт, осевшая куча),
+      FPS в левом верхнем углу, переключение режимов 1/2/3, resize в широкий и портретный
+      режимы и выход по Esc; для частиц также видны материалы, LOD, тени и пыль во время
+      удара, корка не облекает летящий комок, а stderr не содержит ошибок валидации.
 - [ ] README/AGENTS и `docs/preview.png`/`docs/falling.png`/`docs/dust.png` актуальны, если изменилось
       видимое поведение или структура проекта.

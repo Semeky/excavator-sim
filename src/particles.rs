@@ -4,11 +4,14 @@ use crate::math::{Quat, Vec3};
 use crate::scene::RenderBox;
 use simp_particles::gpu::GpuParticleWorld;
 use simp_particles::{
-    ground, pour_pile, Particle, ParticleMaterial, ParticleWorld, DEFAULT_STEP_SECONDS,
+    cohesive_clod, ground, Particle, ParticleMaterial, ParticleWorld, DEFAULT_STEP_SECONDS,
 };
 
-/// Twelve thousand grains for the compute path.
-pub const GPU_PARTICLE_COUNT: usize = 12_288;
+/// Grains in the GPU bonded clod. A single 12k-particle clod is twelve times heavier at
+/// the same grain size and impact speed: its brittle fragments are thrown across the whole
+/// floor instead of forming a heap. A 2048-grain clod is the same physical scale as the
+/// 1024-grain CPU clod, so both backends show the same bonded-soil behaviour.
+pub const GPU_PARTICLE_COUNT: usize = 2_048;
 /// A lighter pile keeps the interactive CPU comparison responsive.
 pub const CPU_PARTICLE_COUNT: usize = 1_024;
 pub const PARTICLE_RADIUS: f32 = 0.065;
@@ -42,16 +45,24 @@ impl ParticleDemo {
     /// Builds the CPU pile. One thousand grains fit a real-time CPU demo.
     pub fn cpu() -> Self {
         let material = ParticleMaterial::default();
-        let particles = pour_pile(CPU_PARTICLE_COUNT, PARTICLE_RADIUS, &material, 0.0);
-        let world = ParticleWorld::new(particles, material, vec![ground(0.0)]);
+        let clod = cohesive_clod(CPU_PARTICLE_COUNT, PARTICLE_RADIUS, &material, 0.0);
+        let world =
+            ParticleWorld::new_with_bonds(clod.particles, clod.bonds, material, vec![ground(0.0)]);
         Self::from_backend(Backend::Cpu(Box::new(world)), CPU_PARTICLE_COUNT)
     }
 
-    /// Builds the GPU pile, uploading 12288 particles and a single floor collider.
+    /// Builds the GPU bonded clod, uploading its particles and bond network plus one floor.
     pub fn gpu(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let material = ParticleMaterial::default();
-        let particles = pour_pile(GPU_PARTICLE_COUNT, PARTICLE_RADIUS, &material, 0.0);
-        let world = GpuParticleWorld::new(device, queue, &particles, &material, &[ground(0.0)]);
+        let clod = cohesive_clod(GPU_PARTICLE_COUNT, PARTICLE_RADIUS, &material, 0.0);
+        let world = GpuParticleWorld::new_with_bonds(
+            device,
+            queue,
+            &clod.particles,
+            &clod.bonds,
+            &material,
+            &[ground(0.0)],
+        );
         Self::from_backend(Backend::Gpu(Box::new(world)), GPU_PARTICLE_COUNT)
     }
 

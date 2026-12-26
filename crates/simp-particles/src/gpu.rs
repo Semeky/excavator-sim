@@ -6,6 +6,7 @@
 //! bound directly as read-only storage by a vertex shader, so no per-frame CPU readback or
 //! instance upload is needed for rendering.
 
+use crate::bond::{bond_links, Bond, MAX_BONDS_PER_PARTICLE};
 use crate::collision::{ParticleCollider, ParticleContactBody};
 use crate::material::ParticleMaterial;
 use crate::particle::Particle;
@@ -35,6 +36,21 @@ const BODY_CONTACT_COUNT: usize = 12;
 /// accumulation deterministic (integer atomics commute) and avoids float CAS contention.
 /// Must match `BODY_IMPULSE_SCALE` in `dem.wgsl`.
 const BODY_IMPULSE_SCALE: f32 = 16_384.0;
+
+/// Compute bind groups bind particles, force records, the hash grid, shared atomic state,
+/// bond rest data and the parameter uniform. That is five storage buffers per stage, one
+/// above wgpu's `downlevel_defaults` value of four.
+pub const REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE: u32 = 5;
+
+/// Device limits for the DEM compute path: `downlevel_defaults` with the five storage
+/// buffers needed by the bond-extended bind group. Resolution limits follow the adapter.
+pub fn compute_device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let mut limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+    limits.max_storage_buffers_per_shader_stage = limits
+        .max_storage_buffers_per_shader_stage
+        .max(REQUIRED_STORAGE_BUFFERS_PER_SHADER_STAGE);
+    limits
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -81,6 +97,10 @@ struct GpuParams {
     material_extra: [f32; 4],
     colliders: [GpuCollider; MAX_GPU_COLLIDERS],
     bodies: [GpuBody; MAX_GPU_BODIES],
+    /// Young's modulus, tensile strength, compressive strength and shear strength of bonds.
+    bond_material: [f32; 4],
+    /// `x` is the number of bonds; the remaining words are reserved.
+    bonds: [u32; 4],
 }
 
 const _: () = {
@@ -89,7 +109,9 @@ const _: () = {
     assert!(size_of::<GpuBody>() == 160);
     assert!(std::mem::offset_of!(GpuParams, colliders) == 96);
     assert!(std::mem::offset_of!(GpuParams, bodies) == 608);
-    assert!(size_of::<GpuParams>() == 1_888);
+    assert!(std::mem::offset_of!(GpuParams, bond_material) == 1_888);
+    assert!(std::mem::offset_of!(GpuParams, bonds) == 1_904);
+    assert!(size_of::<GpuParams>() == 1_920);
 };
 
 struct GpuPipelines {
@@ -102,6 +124,9 @@ struct GpuPipelines {
     friction_pass: wgpu::ComputePipeline,
     apply_friction: wgpu::ComputePipeline,
     integrate_positions: wgpu::ComputePipeline,
+    bond_forces: wgpu::ComputePipeline,
+    bond_sleep: wgpu::ComputePipeline,
+    retire_bonds: wgpu::ComputePipeline,
 }
 
 /// GPU-resident particle world. All simulation state stays in storage buffers between steps.
@@ -115,8 +140,10 @@ pub struct GpuParticleWorld {
     grid_entries_buffer: wgpu::Buffer,
     state_buffer: wgpu::Buffer,
     params_buffer: wgpu::Buffer,
+    bond_buffer: wgpu::Buffer,
     params: GpuParams,
     particle_count: usize,
+    bond_count: usize,
     table_size: usize,
     steps: u64,
 }
@@ -130,6 +157,22 @@ impl GpuParticleWorld {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         particles: &[Particle],
+        material: &ParticleMaterial,
+        colliders: &[ParticleCollider],
+    ) -> Self {
+        Self::new_with_bonds(device, queue, particles, &[], material, colliders)
+    }
+
+    /// Uploads particles together with an intact cohesive bond network.
+    ///
+    /// Bonds are static rest data in their own storage buffer; intact/broken flags and the
+    /// fixed adjacency list live at the end of the shared atomic state buffer. The rest
+    /// geometry uses the same [`Bond`] layout as the CPU solver and the same WGSL beam law.
+    pub fn new_with_bonds(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        particles: &[Particle],
+        bonds: &[Bond],
         material: &ParticleMaterial,
         colliders: &[ParticleCollider],
     ) -> Self {
@@ -152,6 +195,9 @@ impl GpuParticleWorld {
         );
 
         let particle_count = particles.len();
+        let bond_count = bonds.len();
+        let bond_count_u32 = u32::try_from(bond_count).expect("bond count must fit in u32");
+        let links = bond_links(particle_count, bonds);
         let table_size = particle_count.saturating_mul(4).max(64).next_power_of_two();
         let particle_count_u32 =
             u32::try_from(particle_count).expect("particle count must fit in u32");
@@ -194,7 +240,7 @@ impl GpuParticleWorld {
                 material.cohesion,
                 material.rolling_resistance,
                 material.linear_drag,
-                0.0,
+                material.bond_damping,
             ],
             colliders: {
                 let mut inline = [GpuCollider::zeroed(); MAX_GPU_COLLIDERS];
@@ -204,6 +250,13 @@ impl GpuParticleWorld {
                 inline
             },
             bodies: [GpuBody::zeroed(); MAX_GPU_BODIES],
+            bond_material: [
+                material.bond_modulus,
+                material.bond_tensile_strength,
+                material.bond_compressive_strength,
+                material.bond_shear_strength,
+            ],
+            bonds: [bond_count_u32, 0, 0, 0],
         };
 
         let particle_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -225,12 +278,19 @@ impl GpuParticleWorld {
             particle_count * size_of::<GridEntry>(),
             wgpu::BufferUsages::STORAGE,
         );
-        // Heads + sleep flags + sleep timers + per-body impulse accumulators share one
-        // atomic buffer.
-        let state_words = table_size + particle_count * 2 + MAX_GPU_BODIES * BODY_STATE_WORDS;
+        // Heads + sleep flags + sleep timers + per-body impulse accumulators + bond
+        // alive/break flags + the fixed per-particle bond link table share one atomic buffer.
+        let bond_active_offset =
+            table_size + particle_count * 2 + MAX_GPU_BODIES * BODY_STATE_WORDS;
+        let bond_link_offset = bond_active_offset + bond_count;
+        let state_words = bond_link_offset + particle_count * MAX_BONDS_PER_PARTICLE;
+        let mut state_data = vec![0_u32; state_words];
+        state_data[..table_size].fill(u32::MAX);
+        state_data[bond_active_offset..bond_link_offset].fill(1);
+        state_data[bond_link_offset..bond_link_offset + links.len()].copy_from_slice(&links);
         let state_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Particle atomic state buffer"),
-            contents: bytemuck::cast_slice(&vec![0_u32; state_words]),
+            contents: bytemuck::cast_slice(&state_data),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -238,6 +298,19 @@ impl GpuParticleWorld {
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let bond_buffer = if bonds.is_empty() {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Particle bond rest buffer"),
+                contents: bytemuck::bytes_of(&Bond::zeroed()),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        } else {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Particle bond rest buffer"),
+                contents: bytemuck::cast_slice(bonds),
+                usage: wgpu::BufferUsages::STORAGE,
+            })
+        };
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("SIMP Particles DEM compute shader"),
@@ -252,6 +325,7 @@ impl GpuParticleWorld {
                 storage_layout_entry(2, false),
                 storage_layout_entry(3, false),
                 uniform_layout_entry(4),
+                storage_layout_entry(5, true),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -286,6 +360,9 @@ impl GpuParticleWorld {
                 "SIMP DEM integrate positions",
                 "integrate_positions",
             ),
+            bond_forces: make_pipeline("SIMP DEM cohesive bond forces", "bond_forces"),
+            bond_sleep: make_pipeline("SIMP DEM bonded grain sleep", "bond_sleep"),
+            retire_bonds: make_pipeline("SIMP DEM retire broken bonds", "retire_bonds"),
         };
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -312,6 +389,10 @@ impl GpuParticleWorld {
                     binding: 4,
                     resource: params_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: bond_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -325,8 +406,10 @@ impl GpuParticleWorld {
             grid_entries_buffer,
             state_buffer,
             params_buffer,
+            bond_buffer,
             params,
             particle_count,
+            bond_count,
             table_size,
             steps: 0,
         }
@@ -335,6 +418,11 @@ impl GpuParticleWorld {
     /// Storage buffer containing `array<Particle>`; also usable as a read-only vertex input.
     pub fn particle_buffer(&self) -> &wgpu::Buffer {
         &self.particle_buffer
+    }
+
+    /// Read-only storage buffer containing the uploaded `array<Bond>` rest geometry.
+    pub fn bond_buffer(&self) -> &wgpu::Buffer {
+        &self.bond_buffer
     }
 
     pub fn particle_count(&self) -> usize {
@@ -428,6 +516,7 @@ impl GpuParticleWorld {
 
         let particle_groups = self.particle_count.div_ceil(WORKGROUP_SIZE as usize) as u32;
         let table_groups = self.table_size.div_ceil(WORKGROUP_SIZE as usize) as u32;
+        let bond_groups = self.bond_count.div_ceil(WORKGROUP_SIZE as usize) as u32;
         let body_state_groups =
             (MAX_GPU_BODIES * BODY_STATE_WORDS).div_ceil(WORKGROUP_SIZE as usize) as u32;
         let mut encoder = self
@@ -452,6 +541,10 @@ impl GpuParticleWorld {
             pass.dispatch_workgroups(particle_groups, 1, 1);
             pass.set_pipeline(&self.pipelines.compute_forces);
             pass.dispatch_workgroups(particle_groups, 1, 1);
+            if self.bond_count > 0 {
+                pass.set_pipeline(&self.pipelines.bond_forces);
+                pass.dispatch_workgroups(particle_groups, 1, 1);
+            }
             pass.set_pipeline(&self.pipelines.integrate_velocities);
             pass.dispatch_workgroups(particle_groups, 1, 1);
 
@@ -464,6 +557,12 @@ impl GpuParticleWorld {
 
             pass.set_pipeline(&self.pipelines.integrate_positions);
             pass.dispatch_workgroups(particle_groups, 1, 1);
+            if self.bond_count > 0 {
+                pass.set_pipeline(&self.pipelines.bond_sleep);
+                pass.dispatch_workgroups(particle_groups, 1, 1);
+                pass.set_pipeline(&self.pipelines.retire_bonds);
+                pass.dispatch_workgroups(bond_groups, 1, 1);
+            }
         }
         self.queue.submit(Some(encoder.finish()));
         self.steps += 1;
@@ -498,6 +597,43 @@ impl GpuParticleWorld {
             .into_iter()
             .filter(|flag| *flag != 0)
             .count()
+    }
+
+    /// Number of cohesive bonds uploaded with this world.
+    pub fn bond_count(&self) -> usize {
+        self.bond_count
+    }
+
+    fn bond_active_word_offset(&self) -> usize {
+        self.table_size + self.particle_count * 2 + MAX_GPU_BODIES * BODY_STATE_WORDS
+    }
+
+    /// Reads the atomic bond flags. Bit 0 is "intact"; bit 1 is "failed this step, to be
+    /// retired at the end of the step".
+    pub fn read_bond_flags(&mut self) -> Vec<u32> {
+        if self.bond_count == 0 {
+            return Vec::new();
+        }
+        read_buffer_range(
+            &self.device,
+            &self.queue,
+            &self.state_buffer,
+            self.bond_active_word_offset() * size_of::<u32>(),
+            self.bond_count * size_of::<u32>(),
+        )
+    }
+
+    /// Number of bonds that are still intact after the last submitted step.
+    pub fn active_bond_count(&mut self) -> usize {
+        self.read_bond_flags()
+            .into_iter()
+            .filter(|flag| flag & 1 != 0)
+            .count()
+    }
+
+    /// Number of bonds that have failed since the world was created.
+    pub fn broken_bond_count(&mut self) -> usize {
+        self.bond_count - self.active_bond_count()
     }
 
     /// Copies the last step's equal-and-opposite impulses for the uploaded contact bodies.
@@ -755,7 +891,7 @@ mod tests {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SIMP Particles unit-test device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: compute_device_limits(&adapter),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
@@ -1174,5 +1310,119 @@ mod tests {
             .map(|particle| particle.position[1])
             .fold(0.0_f32, f32::max);
         assert!(max_y > 0.8, "the GPU heap collapsed flat");
+    }
+
+    #[test]
+    fn gpu_bonded_clod_free_flight_matches_the_cpu_reference() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU bonded free-flight test");
+            return;
+        };
+        let material = ParticleMaterial::DRY_SOIL;
+        let clod = crate::cohesive_clod(128, 0.065, &material, 0.0);
+        let total_bonds = clod.bonds.len();
+        assert!(total_bonds > 0);
+        let mut cpu = ParticleWorld::new_with_bonds(
+            clod.particles.clone(),
+            clod.bonds.clone(),
+            material,
+            Vec::new(),
+        );
+        cpu.solver_mut().set_gravity([0.0; 3]);
+        let mut gpu = GpuParticleWorld::new_with_bonds(
+            &device,
+            &queue,
+            &clod.particles,
+            &clod.bonds,
+            &material,
+            &[],
+        );
+        gpu.set_gravity([0.0; 3]);
+        for _ in 0..240 {
+            cpu.step(DEFAULT_STEP_SECONDS);
+            gpu.step(DEFAULT_STEP_SECONDS);
+        }
+        assert_eq!(
+            cpu.active_bond_count(),
+            total_bonds,
+            "a CPU bond broke in free flight"
+        );
+        assert_eq!(
+            gpu.active_bond_count(),
+            total_bonds,
+            "a GPU bond broke in free flight"
+        );
+        let states = gpu.read_particles();
+        for (index, (cpu_particle, gpu_particle)) in cpu.particles().iter().zip(&states).enumerate()
+        {
+            for axis in 0..3 {
+                assert!(
+                    (cpu_particle.position[axis] - gpu_particle.position[axis]).abs() < 1.0e-3,
+                    "free-flight position mismatch for {index}, axis {axis}: CPU {:?}, GPU {:?}",
+                    cpu_particle.position,
+                    gpu_particle.position
+                );
+                assert!(
+                    (cpu_particle.velocity[axis] - gpu_particle.velocity[axis]).abs() < 1.0e-2,
+                    "free-flight velocity mismatch for {index}, axis {axis}: CPU {:?}, GPU {:?}",
+                    cpu_particle.velocity,
+                    gpu_particle.velocity
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_bonded_clod_breaks_on_impact_and_settles_compact() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU bonded impact test");
+            return;
+        };
+        let material = ParticleMaterial::DRY_SOIL;
+        let clod = crate::cohesive_clod(512, 0.065, &material, 0.0);
+        let total_bonds = clod.bonds.len();
+        assert!(total_bonds > 2_000);
+        let mut gpu = GpuParticleWorld::new_with_bonds(
+            &device,
+            &queue,
+            &clod.particles,
+            &clod.bonds,
+            &material,
+            &[crate::ground(0.0)],
+        );
+        assert_eq!(gpu.active_bond_count(), total_bonds);
+        let steps = (6.0 / DEFAULT_STEP_SECONDS).round() as u32;
+        for _ in 0..steps {
+            gpu.step(DEFAULT_STEP_SECONDS);
+        }
+        let active = gpu.active_bond_count();
+        assert!(
+            active > 0 && active * 2 < total_bonds,
+            "impact should break most bonds into small clods: {active} of {total_bonds} remain"
+        );
+        let asleep = gpu.sleeping_count();
+        assert!(
+            asleep >= 500,
+            "the broken GPU heap did not finish sleeping: {asleep} of 512"
+        );
+        let states = gpu.read_particles();
+        assert!(states.iter().all(|particle| {
+            particle.position.iter().all(|value| value.is_finite())
+                && particle.velocity.iter().all(|value| value.is_finite())
+        }));
+        let min_x = states
+            .iter()
+            .map(|particle| particle.position[0])
+            .fold(f32::INFINITY, f32::min);
+        let max_x = states
+            .iter()
+            .map(|particle| particle.position[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let max_y = states
+            .iter()
+            .map(|particle| particle.position[1])
+            .fold(0.0_f32, f32::max);
+        assert!(max_x - min_x > 0.5 && max_x - min_x < 5.0);
+        assert!(max_y < 0.7, "GPU heap is too tall: {max_y}");
     }
 }

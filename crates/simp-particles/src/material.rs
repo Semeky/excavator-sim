@@ -1,12 +1,18 @@
 //! Physical soil-material definitions shared by the CPU and GPU DEM paths.
 
-/// Parameters of one bulk granular material.
+/// Parameters of one bulk granular material, including its cohesive bond law.
 ///
 /// The model describes soil, sand, wet sand or gravel, not a visual texture. Render-side
 /// presets live in the application crate and never change these values. `cohesion` is the
 /// nominal tensile stress of a grain/grain contact in pascals; the solver multiplies it by
 /// the projected contact area of the two grains. `damping` is an additional dimensionless
 /// dashpot ratio on top of the restitution-derived normal damping.
+///
+/// The `bond_*` fields describe the material bridges that turn a set of grains into a
+/// cohesive soil clod. They use bulk-material units (pascals and a damping ratio) and are
+/// converted to per-bond spring constants from the bond geometry in
+/// [`crate::bond::BondStiffness`]. Setting `bond_modulus` or the strengths to zero disables
+/// bonds, which is the intended behaviour for clean gravel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SoilMaterial {
     /// Solid grain density in kg/m³.
@@ -27,6 +33,16 @@ pub struct SoilMaterial {
     pub rolling_resistance: f32,
     /// Velocity-proportional air drag in 1/s.
     pub linear_drag: f32,
+    /// Young's modulus of a cohesive bridge between two bonded grains, in pascals (N/m²).
+    pub bond_modulus: f32,
+    /// Tensile strength of a cohesive bridge, in pascals.
+    pub bond_tensile_strength: f32,
+    /// Compressive strength of a cohesive bridge, in pascals.
+    pub bond_compressive_strength: f32,
+    /// Shear strength of a cohesive bridge, in pascals.
+    pub bond_shear_strength: f32,
+    /// Additional damping ratio for the axial and rotational bond springs in `0..=1`.
+    pub bond_damping: f32,
 }
 
 impl SoilMaterial {
@@ -41,6 +57,11 @@ impl SoilMaterial {
         damping: 0.04,
         rolling_resistance: 0.18,
         linear_drag: 0.02,
+        bond_modulus: 2_000_000.0,
+        bond_tensile_strength: 50_000.0,
+        bond_compressive_strength: 200_000.0,
+        bond_shear_strength: 25_000.0,
+        bond_damping: 0.30,
     };
 
     /// Clean, cohesionless dry sand: lower stiffness, faster slip and little rolling loss.
@@ -54,6 +75,11 @@ impl SoilMaterial {
         damping: 0.035,
         rolling_resistance: 0.08,
         linear_drag: 0.02,
+        bond_modulus: 350_000.0,
+        bond_tensile_strength: 8_000.0,
+        bond_compressive_strength: 30_000.0,
+        bond_shear_strength: 4_000.0,
+        bond_damping: 0.25,
     };
 
     /// Moist sand: denser, stiffer, much more cohesive and more resistant to rolling.
@@ -67,6 +93,11 @@ impl SoilMaterial {
         damping: 0.10,
         rolling_resistance: 0.22,
         linear_drag: 0.02,
+        bond_modulus: 2_000_000.0,
+        bond_tensile_strength: 90_000.0,
+        bond_compressive_strength: 360_000.0,
+        bond_shear_strength: 45_000.0,
+        bond_damping: 0.30,
     };
 
     /// Clean crushed gravel: angular, stronger elastic rebound and no cohesion.
@@ -80,6 +111,11 @@ impl SoilMaterial {
         damping: 0.03,
         rolling_resistance: 0.14,
         linear_drag: 0.02,
+        bond_modulus: 0.0,
+        bond_tensile_strength: 0.0,
+        bond_compressive_strength: 0.0,
+        bond_shear_strength: 0.0,
+        bond_damping: 0.0,
     };
 
     /// Mass of a solid sphere with `radius` made from this material.
@@ -117,6 +153,11 @@ impl SoilMaterial {
     /// Nominal cohesive force of two touching grains with the smaller grain radius.
     pub fn cohesion_force(&self, radius: f32) -> f32 {
         self.cohesion * std::f32::consts::PI * radius * radius
+    }
+
+    /// Whether this material can hold particles in a bonded soil clod.
+    pub fn forms_bonds(&self) -> bool {
+        self.bond_modulus > 0.0 && self.bond_tensile_strength > 0.0
     }
 
     /// Panics when a material would produce NaN or a non-dissipative simulation.
@@ -160,6 +201,31 @@ impl SoilMaterial {
         assert!(
             self.linear_drag.is_finite() && self.linear_drag >= 0.0,
             "linear drag must be finite and non-negative"
+        );
+        assert!(
+            self.bond_modulus.is_finite() && self.bond_modulus >= 0.0,
+            "bond modulus must be finite and non-negative"
+        );
+        assert!(
+            self.bond_tensile_strength.is_finite() && self.bond_tensile_strength >= 0.0,
+            "bond tensile strength must be finite and non-negative"
+        );
+        assert!(
+            self.bond_compressive_strength.is_finite() && self.bond_compressive_strength >= 0.0,
+            "bond compressive strength must be finite and non-negative"
+        );
+        assert!(
+            self.bond_shear_strength.is_finite() && self.bond_shear_strength >= 0.0,
+            "bond shear strength must be finite and non-negative"
+        );
+        assert!(
+            self.bond_damping.is_finite() && (0.0..=1.0).contains(&self.bond_damping),
+            "bond damping must be in 0..=1"
+        );
+        assert!(
+            !self.forms_bonds()
+                || (self.bond_compressive_strength > 0.0 && self.bond_shear_strength > 0.0),
+            "a bond-forming material needs positive compressive and shear strength"
         );
     }
 }
@@ -269,6 +335,13 @@ mod tests {
         assert!(dry_sand.cohesion < dry_soil.cohesion);
         assert_eq!(SoilMaterial::GRAVEL.cohesion, 0.0);
         assert!(densities.windows(2).any(|pair| pair[0] != pair[1]));
+        assert!(dry_soil.forms_bonds());
+        assert!(dry_sand.forms_bonds());
+        assert!(wet_sand.forms_bonds());
+        assert!(!SoilMaterial::GRAVEL.forms_bonds());
+        assert!(wet_sand.bond_tensile_strength > dry_soil.bond_tensile_strength);
+        assert!(dry_soil.bond_tensile_strength > dry_sand.bond_tensile_strength);
+        assert!(wet_sand.bond_modulus >= dry_soil.bond_modulus);
     }
 
     #[test]

@@ -58,6 +58,19 @@ struct Body {
     inverse_inertia_z: vec4<f32>,
 }
 
+struct Bond {
+    owner: u32,
+    other: u32,
+    // Reserved for bond kinds; zero for the elastic soil bond.
+    flags: u32,
+    reserved: u32,
+    // Rest offset from the owner to the other particle in the owner's local frame.
+    rest_local: vec3<f32>,
+    rest_length: f32,
+    // Rest orientation of the other particle relative to the owner.
+    rest_relative: vec4<f32>,
+}
+
 struct Params {
     // xyz = gravity, w = dt.
     gravity_dt: vec4<f32>,
@@ -75,6 +88,10 @@ struct Params {
     colliders: array<Collider, 8>,
     // Up to eight moving or dynamic plane/sphere/AABB/OBB contact bodies inline.
     bodies: array<Body, 8>,
+    // x = bond Young's modulus, y = tensile strength, z = compressive, w = shear (Pa).
+    bond_material: vec4<f32>,
+    // x = bond count; the other words are reserved.
+    bonds: vec4<u32>,
 }
 
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
@@ -85,6 +102,7 @@ struct Params {
 // (f32 bit patterns).
 @group(0) @binding(3) var<storage, read_write> state: array<atomic<u32>>;
 @group(0) @binding(4) var<uniform> params: Params;
+@group(0) @binding(5) var<storage, read> bonds: array<Bond>;
 
 struct ColliderHit {
     normal: vec3<f32>,
@@ -123,9 +141,42 @@ const BODY_NORMAL_LINEAR: u32 = 0u;
 const BODY_FRICTION_LINEAR: u32 = 6u;
 const BODY_CONTACT_COUNT: u32 = 12u;
 const BODY_IMPULSE_SCALE: f32 = 16384.0;
+const MAX_GPU_BODIES: u32 = 8u;
+const MAX_BONDS_PER_PARTICLE: u32 = 16u;
+const INVALID_BOND: u32 = 4294967295u;
+const BOND_RADIUS_FACTOR: f32 = 0.55;
+const BOND_POISSON_RATIO: f32 = 0.25;
 
 fn body_state_base(index: u32) -> u32 {
     return params.counts.y + params.counts.x * 2u + index * BODY_STATE_WORDS;
+}
+
+// Bond flags and adjacency live after the fixed-size body impulse region:
+// [bond count: alive flags][particle count * MAX_BONDS_PER_PARTICLE: bond indices].
+// Bit 0 of a flag means intact, bit 1 means "failed this step, retire after integration".
+fn bond_active_base() -> u32 {
+    return params.counts.y + params.counts.x * 2u + MAX_GPU_BODIES * BODY_STATE_WORDS;
+}
+
+fn bond_link_base() -> u32 {
+    return bond_active_base() + params.bonds.x;
+}
+
+fn bond_link_slot(particle: u32, slot: u32) -> u32 {
+    return bond_link_base() + particle * MAX_BONDS_PER_PARTICLE + slot;
+}
+
+fn has_active_bond(particle: u32) -> bool {
+    if (params.bonds.x == 0u) {
+        return false;
+    }
+    for (var slot: u32 = 0u; slot < MAX_BONDS_PER_PARTICLE; slot = slot + 1u) {
+        let link = atomicLoad(&state[bond_link_slot(particle, slot)]);
+        if (link != INVALID_BOND && (atomicLoad(&state[bond_active_base() + link]) & 1u) != 0u) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn fixed_impulse(slot: u32) -> f32 {
@@ -226,6 +277,32 @@ fn quat_rotate_inverse(quaternion: vec4<f32>, vector: vec3<f32>) -> vec3<f32> {
     return quat_rotate(vec4<f32>(-quaternion.xyz, quaternion.w), vector);
 }
 
+fn quat_mul(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(
+        a.xyz * b.w + b.xyz * a.w + cross(a.xyz, b.xyz),
+        a.w * b.w - dot(a.xyz, b.xyz),
+    );
+}
+
+fn quat_conj(quaternion: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(-quaternion.xyz, quaternion.w);
+}
+
+// Shortest-arc rotation vector of a unit quaternion, radians. Matches quat_log in math.rs.
+fn quat_log(quaternion: vec4<f32>) -> vec3<f32> {
+    var vector = quaternion.xyz;
+    var scalar = quaternion.w;
+    if (scalar < 0.0) {
+        vector = -vector;
+        scalar = -scalar;
+    }
+    let vector_length = length(vector);
+    if (vector_length < 1.0e-7) {
+        return 2.0 * vector;
+    }
+    return vector * (2.0 * atan2(vector_length, scalar) / vector_length);
+}
+
 fn particle_inverse_inertia(particle: Particle) -> f32 {
     return 1.0 / (0.4 * particle.mass * particle.radius * particle.radius);
 }
@@ -241,12 +318,12 @@ fn rotational_inverse_mass(particle: Particle, lever: vec3<f32>, direction: vec3
 
 fn integrate_orientation(quaternion: vec4<f32>, angular_velocity: vec3<f32>, dt: f32) -> vec4<f32> {
     let spin = vec4<f32>(
-        angular_velocity.z * quaternion.y - angular_velocity.y * quaternion.z
-            + angular_velocity.x * quaternion.w,
-        angular_velocity.x * quaternion.z - angular_velocity.z * quaternion.x
-            + angular_velocity.y * quaternion.w,
-        angular_velocity.y * quaternion.x - angular_velocity.x * quaternion.y
-            + angular_velocity.z * quaternion.w,
+        angular_velocity.x * quaternion.w + angular_velocity.y * quaternion.z
+            - angular_velocity.z * quaternion.y,
+        angular_velocity.y * quaternion.w + angular_velocity.z * quaternion.x
+            - angular_velocity.x * quaternion.z,
+        angular_velocity.z * quaternion.w + angular_velocity.x * quaternion.y
+            - angular_velocity.y * quaternion.x,
         -(angular_velocity.x * quaternion.x + angular_velocity.y * quaternion.y
             + angular_velocity.z * quaternion.z),
     );
@@ -582,7 +659,10 @@ fn integrate_velocities(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let retention = exp(-params.material_extra.z * simulation_dt());
     let velocity = (particle.velocity + acceleration * simulation_dt()) * retention;
     particles[index].velocity = velocity;
-    particles[index].angular_velocity = particle.angular_velocity * retention;
+    let angular_acceleration =
+        force_records[index].angular.xyz * particle_inverse_inertia(particle);
+    particles[index].angular_velocity =
+        (particle.angular_velocity + angular_acceleration * simulation_dt()) * retention;
 }
 
 // One Jacobi friction relaxation pass. All reads come from the current linear and angular
@@ -849,11 +929,26 @@ fn integrate_positions(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
     let speed = length(particle.velocity);
     let spin_speed = length(particle.angular_velocity) * particle.radius;
+    let timer_slot = quiet_timer_slot(index);
+    if (has_active_bond(index)) {
+        // A bonded grain can be supported through its bond network rather than a direct
+        // contact. Accumulate the quiet timer only; bond_sleep freezes this grain once its
+        // own timer and the timers of all bonded neighbours have reached the threshold.
+        if (speed < params.sleep.x && spin_speed < params.sleep.z) {
+            let quiet_time = min(
+                bitcast<f32>(atomicLoad(&state[timer_slot])) + dt,
+                params.sleep.y,
+            );
+            atomicStore(&state[timer_slot], bitcast<u32>(quiet_time));
+        } else {
+            atomicStore(&state[timer_slot], bitcast<u32>(0.0));
+        }
+        return;
+    }
     if (force_records[index].force.w > 0.5
         && speed < params.sleep.x
         && spin_speed < params.sleep.z
     ) {
-        let timer_slot = quiet_timer_slot(index);
         let quiet_time = bitcast<f32>(atomicLoad(&state[timer_slot])) + dt;
         if (quiet_time >= params.sleep.y) {
             atomicStore(&state[params.counts.y + index], 1u);
@@ -866,4 +961,170 @@ fn integrate_positions(@builtin(global_invocation_id) invocation: vec3<u32>) {
     } else {
         atomicStore(&state[quiet_timer_slot(index)], bitcast<u32>(0.0));
     }
+}
+
+// A bonded grain sleeps only after it and all of its bonded neighbours have been quiet
+// for the full sleep time. This is evaluated from timers already updated by
+// integrate_positions. A sleeping endpoint remains an immovable support for an awake bonded
+// neighbour (bond_forces applies the matching reaction only to the awake grain), which is
+// the same approximation the contact solver uses for sleeping particles. Keeping the
+// awake-side bonds active avoids a sudden loss of cohesion during a wake-up cascade.
+@compute @workgroup_size(64)
+fn bond_sleep(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let index = invocation.x;
+    if (index >= params.counts.x || is_asleep(index) || !has_active_bond(index)) {
+        return;
+    }
+    let timer = bitcast<f32>(atomicLoad(&state[quiet_timer_slot(index)]));
+    if (timer < params.sleep.y) {
+        return;
+    }
+    let particle = particles[index];
+    if (length(particle.velocity) >= params.sleep.x
+        || length(particle.angular_velocity) * particle.radius >= params.sleep.z) {
+        return;
+    }
+    for (var slot: u32 = 0u; slot < MAX_BONDS_PER_PARTICLE; slot = slot + 1u) {
+        let link = atomicLoad(&state[bond_link_slot(index, slot)]);
+        if (link == INVALID_BOND || (atomicLoad(&state[bond_active_base() + link]) & 1u) == 0u) {
+            continue;
+        }
+        let bond = bonds[link];
+        let other = select(bond.owner, bond.other, bond.owner == index);
+        if (!is_asleep(other)) {
+            let other_timer = bitcast<f32>(atomicLoad(&state[quiet_timer_slot(other)]));
+            if (other_timer < params.sleep.y) {
+                return;
+            }
+        }
+    }
+    atomicStore(&state[params.counts.y + index], 1u);
+    particles[index].velocity = vec3<f32>(0.0);
+    particles[index].angular_velocity = vec3<f32>(0.0);
+}
+
+@compute @workgroup_size(64)
+fn retire_bonds(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    if (invocation.x >= params.bonds.x) {
+        return;
+    }
+    let slot = bond_active_base() + invocation.x;
+    if ((atomicLoad(&state[slot]) & 3u) == 3u) {
+        atomicAnd(&state[slot], 4294967294u);
+    }
+}
+
+// Adds equal-and-opposite elastic-beam loads for every intact bond incident to this grain.
+// Each bond is evaluated from the shared owner/other rest data; both endpoints therefore see
+// the same extension, relative orientation and failure decision. A failed bond stays active
+// until retire_bonds runs so that both endpoints receive its final, balanced force.
+@compute @workgroup_size(64)
+fn bond_forces(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let index = invocation.x;
+    if (index >= params.counts.x || is_asleep(index) || params.bonds.x == 0u) {
+        return;
+    }
+    let bonds_enabled = params.bond_material.x > 0.0 && params.bond_material.y > 0.0;
+    var total_force = vec3<f32>(0.0);
+    var total_torque = vec3<f32>(0.0);
+    for (var slot: u32 = 0u; slot < MAX_BONDS_PER_PARTICLE; slot = slot + 1u) {
+        let link = atomicLoad(&state[bond_link_slot(index, slot)]);
+        if (link == INVALID_BOND) {
+            continue;
+        }
+        let flag_slot = bond_active_base() + link;
+        if ((atomicLoad(&state[flag_slot]) & 1u) == 0u) {
+            continue;
+        }
+        if (!bonds_enabled) {
+            atomicOr(&state[flag_slot], 2u);
+            continue;
+        }
+        let bond = bonds[link];
+        let owner_index = bond.owner;
+        let other_index = bond.other;
+        let owner = particles[owner_index];
+        let other = particles[other_index];
+        let offset = other.position - owner.position;
+        let distance_squared = dot(offset, offset);
+        if (distance_squared <= 1.0e-20) {
+            continue;
+        }
+        let distance = sqrt(distance_squared);
+        let direction = offset / distance;
+
+        let radius = BOND_RADIUS_FACTOR * min(owner.radius, other.radius);
+        let area = 3.14159265 * radius * radius;
+        let second_moment =
+            0.25 * 3.14159265 * radius * radius * radius * radius;
+        let polar_moment = 2.0 * second_moment;
+        let rest = bond.rest_length;
+        let elastic = params.bond_material.x;
+        let axial_stiffness = elastic * area / rest;
+        let bend_stiffness = elastic * second_moment / rest;
+        let shear_modulus = elastic / (2.0 * (1.0 + BOND_POISSON_RATIO));
+        let twist_stiffness = shear_modulus * polar_moment / rest;
+        let reduced_mass = owner.mass * other.mass / (owner.mass + other.mass);
+        let inertia_owner = 0.4 * owner.mass * owner.radius * owner.radius;
+        let inertia_other = 0.4 * other.mass * other.radius * other.radius;
+        let reduced_inertia = inertia_owner * inertia_other / (inertia_owner + inertia_other);
+        let damping = params.material_extra.w;
+        let axial_damping = 2.0 * damping * sqrt(axial_stiffness * reduced_mass);
+        let bend_damping = 2.0 * damping * sqrt(bend_stiffness * reduced_inertia);
+        let twist_damping = 2.0 * damping * sqrt(twist_stiffness * reduced_inertia);
+
+        let stretch = distance - rest;
+        let relative_velocity = other.velocity - owner.velocity;
+        let axial_velocity = dot(relative_velocity, direction);
+        let tension = axial_stiffness * stretch + axial_damping * axial_velocity;
+        let force_on_other = -direction * tension;
+
+        let q_owner = owner.orientation;
+        let relative_orientation = quat_mul(quat_conj(q_owner), other.orientation);
+        let orientation_error = quat_mul(relative_orientation, quat_conj(bond.rest_relative));
+        let rotation_vector_local = quat_log(orientation_error);
+        let axis_local = bond.rest_local / rest;
+        let twist_angle = dot(rotation_vector_local, axis_local);
+        let twist_local = axis_local * twist_angle;
+        let bend_local = rotation_vector_local - twist_local;
+
+        let relative_angular_velocity = other.angular_velocity - owner.angular_velocity;
+        let relative_spin_local = quat_rotate_inverse(q_owner, relative_angular_velocity);
+        let twist_rate = dot(relative_spin_local, axis_local);
+        let twist_velocity_local = axis_local * twist_rate;
+        let bend_velocity_local = relative_spin_local - twist_velocity_local;
+
+        let bend_moment_local =
+            bend_stiffness * bend_local + bend_damping * bend_velocity_local;
+        let twist_moment_local =
+            twist_stiffness * twist_local + twist_damping * twist_velocity_local;
+        let torque_local = bend_moment_local + twist_moment_local;
+        let torque_on_other = -quat_rotate(q_owner, torque_local);
+
+        let axial_stress = tension / area;
+        let bending_stress = length(bend_moment_local) * radius / second_moment;
+        let shear_stress = length(twist_moment_local) * radius / polar_moment;
+        if (axial_stress + bending_stress > params.bond_material.y
+            || -axial_stress + bending_stress > params.bond_material.z
+            || shear_stress > params.bond_material.w
+        ) {
+            atomicOr(&state[flag_slot], 2u);
+        }
+
+        if (index == other_index) {
+            total_force = total_force + force_on_other;
+            total_torque = total_torque + torque_on_other;
+        } else {
+            total_force = total_force - force_on_other;
+            total_torque = total_torque - torque_on_other;
+        }
+    }
+    force_records[index].force = vec4<f32>(
+        force_records[index].force.xyz + total_force,
+        force_records[index].force.w,
+    );
+    force_records[index].angular = vec4<f32>(
+        force_records[index].angular.xyz + total_torque,
+        0.0,
+    );
 }

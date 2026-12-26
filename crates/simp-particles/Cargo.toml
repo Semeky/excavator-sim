@@ -21,3 +21,8 @@ pollster = "0.4.0"
 name = "gpu_bench"
 path = "examples/gpu_bench.rs"
 required-features = ["gpu"]
+
+[[example]]
+name = "gpu_clod_bench"
+path = "examples/gpu_clod_bench.rs"
+required-features = ["gpu"]

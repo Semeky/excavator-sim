@@ -61,6 +61,11 @@ const SOIL_SURFACE_CELL_SIZE: f32 =
 const SOIL_SURFACE_SPLAT_RADIUS: f32 = 0.105;
 const SOIL_SURFACE_TOP_FRACTION: f32 = 0.15;
 const SOIL_SURFACE_MAX_SPEED: f32 = 0.5;
+/// The renderer-only soil skin waits until the debris of a reset scene has landed. Fast
+/// falling grains are already rejected by `SOIL_SURFACE_MAX_SPEED`, but at the apex of a
+/// short launch a whole clod can be momentarily slow while still in the air; splatting it
+/// then would wrap the airborne clod in a floating sheet with vertical sides.
+const SOIL_SURFACE_SETTLE_SECONDS: f32 = 0.75;
 const SOIL_SURFACE_VERTEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE * 6;
 
 /// One LOD level is a pair of smooth-sphere segments; level 0 is the full mesh.
@@ -883,7 +888,11 @@ impl ParticleGpuRenderer {
                 SOIL_SURFACE_TOP_FRACTION,
                 particle_count as f32,
                 SOIL_SURFACE_MAX_SPEED,
-                0.0,
+                if self.effect_time >= SOIL_SURFACE_SETTLE_SECONDS {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
         };
         self.queue.write_buffer(
@@ -1631,7 +1640,7 @@ mod tests {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SIMP Engine visual-surface test device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            required_limits: simp_particles::gpu::compute_device_limits(&adapter),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
@@ -1722,6 +1731,10 @@ mod tests {
         let depth_copy = make_depth("Visual soil test depth copy");
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_copy_view = depth_copy.create_view(&wgpu::TextureViewDescriptor::default());
+        // The test renders one frozen frame without going through the reset frame first.
+        renderer.last_particle_count = Some(particles.len());
+        renderer.pending_reset = false;
+        renderer.effect_time = SOIL_SURFACE_SETTLE_SECONDS + 0.1;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         renderer.render_world(
             &mut encoder,

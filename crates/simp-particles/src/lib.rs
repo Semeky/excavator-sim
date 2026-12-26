@@ -11,6 +11,8 @@
 
 mod math;
 
+pub mod bond;
+pub mod clod;
 pub mod clump;
 pub mod collision;
 pub mod grid;
@@ -22,6 +24,11 @@ pub mod world;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
+pub use bond::{
+    bond_links, create_bonds, Bond, BondStiffness, BOND_POISSON_RATIO, BOND_RADIUS_FACTOR,
+    INVALID_BOND, MAX_BONDS_PER_PARTICLE,
+};
+pub use clod::{cohesive_clod, SoilClod};
 pub use clump::{clump_seed_for_index, clump_shape, ClumpShape, ClumpSphere};
 pub use collision::{
     contact_with, ground, tray_colliders, ObbCollider, ParticleCollider, ParticleContactBody,

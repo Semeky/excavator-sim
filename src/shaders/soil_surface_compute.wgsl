@@ -18,7 +18,7 @@ struct SoilSurfaceParams {
     // x = half extent (m), y = cell size, z = inverse cell size, w = splat radius.
     grid: vec4<f32>,
     // x = fraction of particle radius added to the column top, y = particle count,
-    // z = maximum grain speed for inclusion.
+    // z = maximum grain speed for inclusion, w = 1 once the visual skin is allowed to form.
     surface: vec4<f32>,
 }
 
@@ -31,6 +31,9 @@ struct SoilSurfaceParams {
 fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let index = invocation.x;
     if (index >= u32(surface_params.surface.y)) {
+        return;
+    }
+    if (surface_params.surface.w < 0.5) {
         return;
     }
     let particle = particles[index];
