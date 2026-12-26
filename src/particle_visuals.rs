@@ -129,7 +129,7 @@ pub struct ParticleMaterialGpu {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct ParticleAppearance {
-    /// Random seed for local rotation and ellipsoid axis selection.
+    /// Random seed for clump lobes, local grain detail and ellipsoid axis selection.
     pub seed: u32,
     /// Index into [`MATERIAL_DEFINITIONS`].
     pub material: u32,
@@ -193,7 +193,9 @@ pub fn mesh_family_for_material(material: u32) -> u32 {
 pub fn appearance_for_particle(index: u32) -> ParticleAppearance {
     let material = material_for_particle(index);
     let definition = &MATERIAL_DEFINITIONS[material as usize];
-    let seed = mix32(index ^ 0x9E37_79B9);
+    // This is the same stable entropy as `simp_particles::clump_seed_for_index`. Keeping
+    // the formula here preserves the data-only renderer boundary; a test pins the match.
+    let seed = mix32(index ^ 0x6C8E_9CF3);
     let size_t = ((seed >> 8) & 0xFFFF) as f32 / 65_535.0;
     let flatness_t = ((seed >> 24) & 0xFF) as f32 / 255.0;
     ParticleAppearance {
@@ -404,5 +406,21 @@ mod tests {
             seen.insert(material_for_particle(index));
         }
         assert_eq!(seen.len(), PARTICLE_MATERIAL_COUNT);
+    }
+
+    #[test]
+    fn appearance_seed_describes_the_same_multisphere_clump_as_the_physics_side() {
+        for index in 0..2_048_u32 {
+            let appearance = appearance_for_particle(index);
+            assert_eq!(appearance.seed, simp_particles::clump_seed_for_index(index));
+            let shape = simp_particles::clump_shape(appearance.seed);
+            assert!((2..=4).contains(&shape.count));
+            assert!(shape.bounding_radius <= 1.0);
+            assert!(shape.spheres[0].radius > 0.0);
+            for sphere in shape.spheres.iter().take(shape.count) {
+                assert!(sphere.radius > 0.0);
+                assert!(sphere.outer_radius() <= 1.0);
+            }
+        }
     }
 }

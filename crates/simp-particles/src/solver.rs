@@ -1,4 +1,4 @@
-//! CPU soft-sphere discrete-element solver.
+//! CPU clump-grain discrete-element solver using a spherical contact proxy.
 //!
 //! Contacts use a linear normal spring with a restitution-derived dashpot. Tangential motion
 //! is opposed by Coulomb friction impulses, applied sequentially after the normal forces have
@@ -25,6 +25,8 @@ struct ContactConstraint {
     target: ContactTarget,
     /// For pairs this points from `first` to `second`; for solids it points out of the wall.
     normal: V3,
+    /// Lever arm from the first particle's centre to the shared contact point.
+    first_lever: V3,
     /// Compressive normal impulse accumulated for this contact during the step.
     normal_impulse: f32,
 }
@@ -34,7 +36,7 @@ enum ContactTarget {
     /// A static collider or a sleeping particle treated as an immovable support.
     Static,
     /// Another moving particle.
-    Particle(usize),
+    Particle { index: usize, lever: V3 },
     /// A rigid body contacted at `point`, with `lever` from its centre of mass.
     Body { index: usize, point: V3, lever: V3 },
 }
@@ -194,10 +196,16 @@ impl DemSolver {
             if !self.asleep[index] {
                 continue;
             }
-            let mut wakes = particles[index].speed() > 1.0e-6;
+            let mut wakes =
+                particles[index].speed() > 1.0e-6 || particles[index].angular_speed() > 1.0e-6;
             if !wakes {
                 self.grid.for_each_neighbor(index, |other_index| {
-                    if !self.asleep[other_index] && particles[other_index].speed() > wake_speed {
+                    if !self.asleep[other_index]
+                        && (particles[other_index].speed() > wake_speed
+                            || particles[other_index].angular_speed()
+                                * particles[other_index].radius
+                                > wake_speed)
+                    {
                         wakes = true;
                     }
                 });
@@ -256,7 +264,7 @@ impl DemSolver {
                     particle.mass * particles[other_index].mass
                         / (particle.mass + particles[other_index].mass)
                 };
-                if let Some((normal, normal_force)) = particle_pair_normal_force(
+                if let Some((normal, normal_force, penetration)) = particle_pair_normal_force(
                     &particle,
                     &particles[other_index],
                     material,
@@ -271,10 +279,12 @@ impl DemSolver {
                         };
                         self.forces[awake] =
                             add(self.forces[awake], scale(support_normal, normal_force));
+                        let awake_radius = particles[awake].radius;
                         self.contacts.push(ContactConstraint {
                             first: awake,
                             target: ContactTarget::Static,
                             normal: support_normal,
+                            first_lever: scale(support_normal, -(awake_radius - 0.5 * penetration)),
                             normal_impulse: normal_force * dt,
                         });
                         self.in_contact[awake] = true;
@@ -287,8 +297,15 @@ impl DemSolver {
                         add(self.forces[other_index], scale(normal, normal_force));
                     self.contacts.push(ContactConstraint {
                         first: index,
-                        target: ContactTarget::Particle(other_index),
+                        target: ContactTarget::Particle {
+                            index: other_index,
+                            lever: scale(
+                                normal,
+                                -(particles[other_index].radius - 0.5 * penetration),
+                            ),
+                        },
                         normal,
+                        first_lever: scale(normal, particle.radius - 0.5 * penetration),
                         normal_impulse: normal_force * dt,
                     });
                     self.in_contact[index] = true;
@@ -308,6 +325,7 @@ impl DemSolver {
                         first: index,
                         target: ContactTarget::Static,
                         normal: contact.normal,
+                        first_lever: sub(contact.point, particle.position),
                         normal_impulse: normal_force * dt,
                     });
                     self.in_contact[index] = true;
@@ -328,7 +346,7 @@ impl DemSolver {
                 let inverse_effective_mass =
                     body.inverse_effective_mass_at(lever, contact.normal) + particle.mass.recip();
                 let reduced_mass = inverse_effective_mass.recip();
-                let normal_force = (material.normal_stiffness * contact.penetration
+                let normal_force = (material.stiffness * contact.penetration
                     - material.normal_damping(reduced_mass) * normal_speed)
                     .max(0.0);
                 self.forces[index] = add(self.forces[index], scale(contact.normal, normal_force));
@@ -354,6 +372,7 @@ impl DemSolver {
                         lever,
                     },
                     normal: contact.normal,
+                    first_lever: sub(contact.point, particle.position),
                     normal_impulse,
                 });
                 self.in_contact[index] = true;
@@ -373,32 +392,53 @@ impl DemSolver {
             );
         }
 
-        // Velocity-level Coulomb friction. Projecting one contact at a time is dissipative
-        // for any number of simultaneous contacts: every impulse only removes tangential
-        // relative velocity and is bounded by the normal impulse from the same step.
+        // Velocity-level Coulomb friction. The static limit holds a sticking contact; once
+        // stopping it would need more than `mu_s * J_n`, the dynamic limit `mu_d * J_n` is
+        // used instead. Contact velocities include particle spin, so sliding spins grains up.
         for constraint in &self.contacts {
-            let impulse_limit = material.friction * constraint.normal_impulse;
-            if impulse_limit <= 0.0 {
+            let static_limit = material.static_friction * constraint.normal_impulse;
+            let dynamic_limit = material.dynamic_friction * constraint.normal_impulse;
+            if static_limit <= 0.0 || dynamic_limit <= 0.0 {
                 continue;
             }
             let first = particles[constraint.first];
             match constraint.target {
-                ContactTarget::Particle(second_index) => {
+                ContactTarget::Particle {
+                    index: second_index,
+                    lever: second_lever,
+                } => {
                     let second = particles[second_index];
-                    let relative_velocity = sub(second.velocity, first.velocity);
+                    let first_contact_velocity = first.contact_velocity(constraint.first_lever);
+                    let second_contact_velocity = second.contact_velocity(second_lever);
+                    let relative_velocity = sub(second_contact_velocity, first_contact_velocity);
                     let normal_speed = dot(relative_velocity, constraint.normal);
                     let tangential = sub(relative_velocity, scale(constraint.normal, normal_speed));
                     let tangential_speed = length(tangential);
                     if tangential_speed <= 1.0e-6 {
                         continue;
                     }
-                    let inverse_effective_mass = first.mass.recip() + second.mass.recip();
-                    let magnitude = (tangential_speed / inverse_effective_mass).min(impulse_limit);
-                    let impulse = scale(tangential, magnitude / tangential_speed);
-                    particles[constraint.first].velocity =
-                        add(first.velocity, scale(impulse, first.mass.recip()));
-                    particles[second_index].velocity =
-                        sub(second.velocity, scale(impulse, second.mass.recip()));
+                    let tangent = scale(tangential, tangential_speed.recip());
+                    let inverse_effective_mass = first.mass.recip()
+                        + second.mass.recip()
+                        + rotational_inverse_mass(&first, constraint.first_lever, tangent)
+                        + rotational_inverse_mass(&second, second_lever, tangent);
+                    let stopping_impulse = tangential_speed / inverse_effective_mass;
+                    let magnitude = if stopping_impulse <= static_limit {
+                        stopping_impulse
+                    } else {
+                        dynamic_limit
+                    };
+                    let impulse = scale(tangent, magnitude);
+                    apply_particle_impulse(
+                        &mut particles[constraint.first],
+                        constraint.first_lever,
+                        impulse,
+                    );
+                    apply_particle_impulse(
+                        &mut particles[second_index],
+                        second_lever,
+                        scale(impulse, -1.0),
+                    );
                 }
                 ContactTarget::Body {
                     index: body_index,
@@ -411,7 +451,8 @@ impl DemSolver {
                         body.center_of_mass,
                         point,
                     );
-                    let relative_velocity = sub(first.velocity, body_velocity);
+                    let particle_contact_velocity = first.contact_velocity(constraint.first_lever);
+                    let relative_velocity = sub(particle_contact_velocity, body_velocity);
                     let normal_speed = dot(relative_velocity, constraint.normal);
                     let tangential = sub(relative_velocity, scale(constraint.normal, normal_speed));
                     let tangential_speed = length(tangential);
@@ -419,12 +460,21 @@ impl DemSolver {
                         continue;
                     }
                     let tangent = scale(tangential, tangential_speed.recip());
-                    let inverse_effective_mass =
-                        first.mass.recip() + body.inverse_effective_mass_at(lever, tangent);
-                    let magnitude = (tangential_speed / inverse_effective_mass).min(impulse_limit);
+                    let inverse_effective_mass = first.mass.recip()
+                        + rotational_inverse_mass(&first, constraint.first_lever, tangent)
+                        + body.inverse_effective_mass_at(lever, tangent);
+                    let stopping_impulse = tangential_speed / inverse_effective_mass;
+                    let magnitude = if stopping_impulse <= static_limit {
+                        stopping_impulse
+                    } else {
+                        dynamic_limit
+                    };
                     let impulse = scale(tangent, magnitude);
-                    particles[constraint.first].velocity =
-                        sub(first.velocity, scale(impulse, first.mass.recip()));
+                    apply_particle_impulse(
+                        &mut particles[constraint.first],
+                        constraint.first_lever,
+                        scale(impulse, -1.0),
+                    );
                     apply_body_impulse(
                         &mut body_work[body_index],
                         body,
@@ -433,16 +483,87 @@ impl DemSolver {
                     );
                 }
                 ContactTarget::Static => {
-                    let normal_speed = dot(first.velocity, constraint.normal);
-                    let tangential = sub(first.velocity, scale(constraint.normal, normal_speed));
+                    let contact_velocity = first.contact_velocity(constraint.first_lever);
+                    let normal_speed = dot(contact_velocity, constraint.normal);
+                    let tangential = sub(contact_velocity, scale(constraint.normal, normal_speed));
                     let tangential_speed = length(tangential);
                     if tangential_speed <= 1.0e-6 {
                         continue;
                     }
-                    let magnitude = (first.mass * tangential_speed).min(impulse_limit);
-                    let impulse = scale(tangential, magnitude / tangential_speed);
-                    particles[constraint.first].velocity =
-                        sub(first.velocity, scale(impulse, first.mass.recip()));
+                    let tangent = scale(tangential, tangential_speed.recip());
+                    let inverse_effective_mass = first.mass.recip()
+                        + rotational_inverse_mass(&first, constraint.first_lever, tangent);
+                    let stopping_impulse = tangential_speed / inverse_effective_mass;
+                    let magnitude = if stopping_impulse <= static_limit {
+                        stopping_impulse
+                    } else {
+                        dynamic_limit
+                    };
+                    let impulse = scale(tangent, -magnitude);
+                    apply_particle_impulse(
+                        &mut particles[constraint.first],
+                        constraint.first_lever,
+                        impulse,
+                    );
+                }
+            }
+        }
+
+        // Rolling resistance is a bounded couple opposing relative spin in the tangent plane
+        // of each contact. It is weak enough to preserve rolling, but lets angular velocity
+        // decay so clumps stop tumbling and the pile can fall asleep.
+        let rolling_coefficient = material.rolling_resistance;
+        if rolling_coefficient > 0.0 {
+            for constraint in &self.contacts {
+                let normal_impulse = constraint.normal_impulse;
+                if normal_impulse <= 0.0 {
+                    continue;
+                }
+                let first = particles[constraint.first];
+                match constraint.target {
+                    ContactTarget::Particle {
+                        index: second_index,
+                        ..
+                    } => {
+                        let second = particles[second_index];
+                        let rolling = sub(second.angular_velocity, first.angular_velocity);
+                        let rolling_speed = length(rolling);
+                        if rolling_speed <= 1.0e-7 {
+                            continue;
+                        }
+                        let inverse_inertia = first.inverse_inertia() + second.inverse_inertia();
+                        let effective_radius =
+                            (first.radius * second.radius) / (first.radius + second.radius);
+                        let limit = rolling_coefficient * effective_radius * normal_impulse;
+                        let magnitude = (rolling_speed / inverse_inertia).min(limit);
+                        let angular_impulse = scale(rolling, magnitude / rolling_speed);
+                        particles[constraint.first].angular_velocity = add(
+                            first.angular_velocity,
+                            scale(angular_impulse, first.inverse_inertia()),
+                        );
+                        particles[second_index].angular_velocity = sub(
+                            second.angular_velocity,
+                            scale(angular_impulse, second.inverse_inertia()),
+                        );
+                    }
+                    ContactTarget::Static => {
+                        let rolling = scale(first.angular_velocity, -1.0);
+                        let rolling_speed = length(rolling);
+                        if rolling_speed <= 1.0e-7 {
+                            continue;
+                        }
+                        let limit = rolling_coefficient * first.radius * normal_impulse;
+                        let magnitude = (rolling_speed / first.inverse_inertia()).min(limit);
+                        let angular_impulse = scale(rolling, magnitude / rolling_speed);
+                        particles[constraint.first].angular_velocity = add(
+                            first.angular_velocity,
+                            scale(angular_impulse, first.inverse_inertia()),
+                        );
+                    }
+                    ContactTarget::Body { .. } => {
+                        // A rigid-body contact also has finite angular inertia. Its coupled
+                        // rolling impulse is intentionally left to the body solver for now.
+                    }
                 }
             }
         }
@@ -455,15 +576,20 @@ impl DemSolver {
                 particles[index].position,
                 scale(particles[index].velocity, dt),
             );
+            particles[index].integrate_orientation(dt);
             if self.asleep[index] {
                 continue;
             }
-            if self.in_contact[index] && particles[index].speed() < DEFAULT_SLEEP_SPEED {
+            let quiet_linear = particles[index].speed() < DEFAULT_SLEEP_SPEED;
+            let quiet_angular = particles[index].angular_speed() * particles[index].radius
+                < DEFAULT_SLEEP_SPEED * 2.0;
+            if self.in_contact[index] && quiet_linear && quiet_angular {
                 self.quiet_time[index] += dt;
                 if self.quiet_time[index] >= DEFAULT_SLEEP_TIME {
                     self.asleep[index] = true;
                     self.quiet_time[index] = 0.0;
                     particles[index].velocity = ZERO;
+                    particles[index].angular_velocity = ZERO;
                 }
             } else {
                 self.quiet_time[index] = 0.0;
@@ -505,6 +631,19 @@ fn apply_body_impulse(
     );
 }
 
+fn rotational_inverse_mass(particle: &Particle, lever: V3, direction: V3) -> f32 {
+    let angular_axis = cross(lever, direction);
+    dot(angular_axis, angular_axis) * particle.inverse_inertia()
+}
+
+fn apply_particle_impulse(particle: &mut Particle, lever: V3, impulse: V3) {
+    particle.velocity = add(particle.velocity, scale(impulse, particle.mass.recip()));
+    particle.angular_velocity = add(
+        particle.angular_velocity,
+        scale(cross(lever, impulse), particle.inverse_inertia()),
+    );
+}
+
 fn required_cell_size(particles: &[Particle]) -> f32 {
     let max_radius = particles
         .iter()
@@ -513,13 +652,13 @@ fn required_cell_size(particles: &[Particle]) -> f32 {
     (2.0 * max_radius * 1.001).max(0.01)
 }
 
-/// Normal force and unit normal (from `i` to `j`) for a touching pair.
+/// Normal force, unit normal (from `i` to `j`) and overlap for a touching pair.
 fn particle_pair_normal_force(
     i: &Particle,
     j: &Particle,
     material: &ParticleMaterial,
     reduced_mass: f32,
-) -> Option<(V3, f32)> {
+) -> Option<(V3, f32, f32)> {
     let offset = sub(j.position, i.position);
     let combined_radius = i.radius + j.radius;
     let distance_squared = length_squared(offset);
@@ -532,10 +671,12 @@ fn particle_pair_normal_force(
     let penetration = combined_radius - distance;
     let relative_velocity = sub(j.velocity, i.velocity);
     let normal_speed = dot(relative_velocity, normal);
-    let normal_force = (material.normal_stiffness * penetration
+    let cohesion_force = material.cohesion_force(i.radius.min(j.radius));
+    let normal_force = (material.stiffness * penetration
         - material.normal_damping(reduced_mass) * normal_speed)
-        .max(0.0);
-    Some((normal, normal_force))
+        .max(0.0)
+        + cohesion_force;
+    Some((normal, normal_force, penetration))
 }
 
 fn static_normal_force(
@@ -544,7 +685,7 @@ fn static_normal_force(
     material: &ParticleMaterial,
 ) -> f32 {
     let normal_speed = dot(particle.velocity, contact.normal);
-    (material.normal_stiffness * contact.penetration
+    (material.stiffness * contact.penetration
         - material.normal_damping(particle.mass) * normal_speed)
         .max(0.0)
 }
@@ -790,6 +931,79 @@ mod tests {
         assert!(
             local[0] < -0.05,
             "particle did not slide downhill: local={local:?}"
+        );
+    }
+
+    #[test]
+    fn cohesion_adds_the_material_projected_contact_force() {
+        let first = Particle::from_material([-0.045, 0.0, 0.0], 0.05, &ParticleMaterial::default());
+        let second = Particle::from_material([0.045, 0.0, 0.0], 0.05, &ParticleMaterial::default());
+        let reduced_mass = first.mass * second.mass / (first.mass + second.mass);
+        let coherent = ParticleMaterial {
+            cohesion: 500.0,
+            ..ParticleMaterial::default()
+        };
+        let cohesionless = ParticleMaterial {
+            cohesion: 0.0,
+            ..coherent
+        };
+
+        let (_, force_with, _) =
+            particle_pair_normal_force(&first, &second, &coherent, reduced_mass).unwrap();
+        let (_, force_without, _) =
+            particle_pair_normal_force(&first, &second, &cohesionless, reduced_mass).unwrap();
+        let expected = coherent.cohesion_force(first.radius.min(second.radius));
+        assert!((force_with - force_without - expected).abs() < 1.0e-4);
+        assert!(
+            expected > 1.0,
+            "cohesion should be measurable at this scale"
+        );
+    }
+
+    #[test]
+    fn sliding_friction_spins_a_grain_and_rolling_resistance_damps_the_spin() {
+        let dt = 1.0 / 480.0;
+        let mut gripping = ParticleMaterial {
+            linear_drag: 0.0,
+            cohesion: 0.0,
+            restitution: 0.0,
+            damping: 0.0,
+            ..ParticleMaterial::default()
+        };
+        let sliding = Particle::new([0.0, 0.0495, 0.0], [1.0, 0.0, 0.0], 0.05, 1.0);
+        let mut friction_world = ParticleWorld::new(vec![sliding], gripping, vec![ground(0.0)]);
+        friction_world.solver_mut().set_gravity(ZERO);
+        friction_world.step(dt);
+        assert!(
+            friction_world.particles()[0].angular_velocity[2] < 0.0,
+            "floor friction should spin the sliding grain into a forward roll"
+        );
+
+        gripping.rolling_resistance = 0.8;
+        let spinning = Particle::new([0.0, 0.0495, 0.0], ZERO, 0.05, 1.0);
+        let mut spinning_particle = spinning;
+        spinning_particle.angular_velocity = [0.0, 0.0, 12.0];
+        let baseline_particle = spinning_particle;
+        let mut damped = ParticleWorld::new(vec![spinning_particle], gripping, vec![ground(0.0)]);
+        let mut baseline = ParticleWorld::new(
+            vec![baseline_particle],
+            ParticleMaterial {
+                rolling_resistance: 0.0,
+                ..gripping
+            },
+            vec![ground(0.0)],
+        );
+        damped.solver_mut().set_gravity(ZERO);
+        baseline.solver_mut().set_gravity(ZERO);
+        for _ in 0..180 {
+            damped.step(dt);
+            baseline.step(dt);
+        }
+        let damped_spin = damped.particles()[0].angular_speed();
+        let baseline_spin = baseline.particles()[0].angular_speed();
+        assert!(
+            damped_spin < baseline_spin,
+            "rolling resistance did not damp spin: {damped_spin} vs {baseline_spin}"
         );
     }
 }

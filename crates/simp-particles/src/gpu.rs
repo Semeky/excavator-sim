@@ -1,4 +1,4 @@
-//! wgpu compute backend for the soft-sphere DEM solver.
+//! wgpu compute backend for the clump-grain DEM solver with spherical contact proxies.
 //!
 //! One step is a chain of dispatches on the `particles` storage buffer: rebuild the spatial
 //! hash grid, wake sleeping neighbours, accumulate normal forces, integrate velocities, run
@@ -78,6 +78,7 @@ struct GpuParams {
     counts: [u32; 4],
     material: [f32; 4],
     sleep: [f32; 4],
+    material_extra: [f32; 4],
     colliders: [GpuCollider; MAX_GPU_COLLIDERS],
     bodies: [GpuBody; MAX_GPU_BODIES],
 }
@@ -86,8 +87,9 @@ const _: () = {
     assert!(size_of::<GridEntry>() == 16);
     assert!(size_of::<GpuCollider>() == 64);
     assert!(size_of::<GpuBody>() == 160);
-    assert!(std::mem::offset_of!(GpuParams, bodies) == 592);
-    assert!(size_of::<GpuParams>() == 1_872);
+    assert!(std::mem::offset_of!(GpuParams, colliders) == 96);
+    assert!(std::mem::offset_of!(GpuParams, bodies) == 608);
+    assert!(size_of::<GpuParams>() == 1_888);
 };
 
 struct GpuPipelines {
@@ -177,16 +179,22 @@ impl GpuParticleWorld {
             grid: [cell_size, cell_size.recip(), 0.0, 0.0],
             counts: [particle_count_u32, table_size_u32, collider_count, 0],
             material: [
-                material.normal_stiffness,
-                material.friction,
+                material.stiffness,
+                material.static_friction,
+                material.dynamic_friction,
                 damping_ratio,
-                material.linear_drag,
             ],
             sleep: [
                 DEFAULT_SLEEP_SPEED,
                 DEFAULT_SLEEP_TIME,
                 DEFAULT_SLEEP_SPEED * 2.0,
                 FRICTION_RELAXATION,
+            ],
+            material_extra: [
+                material.cohesion,
+                material.rolling_resistance,
+                material.linear_drag,
+                0.0,
             ],
             colliders: {
                 let mut inline = [GpuCollider::zeroed(); MAX_GPU_COLLIDERS];
@@ -208,7 +216,7 @@ impl GpuParticleWorld {
         let forces_buffer = zero_buffer(
             device,
             "Particle force buffer",
-            particle_count * size_of::<[f32; 8]>(),
+            particle_count * size_of::<[f32; 12]>(),
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
         let grid_entries_buffer = zero_buffer(
@@ -535,11 +543,11 @@ impl GpuParticleWorld {
 
     /// Number of awake particles that had at least one contact on the last step.
     pub fn contacted_particle_count(&mut self) -> usize {
-        let records: Vec<[f32; 8]> = read_buffer(
+        let records: Vec<[f32; 12]> = read_buffer(
             &self.device,
             &self.queue,
             &self.forces_buffer,
-            self.particle_count * size_of::<[f32; 8]>(),
+            self.particle_count * size_of::<[f32; 12]>(),
         );
         records.iter().filter(|record| record[3] > 0.5).count()
     }
@@ -869,13 +877,71 @@ mod tests {
     }
 
     #[test]
+    fn gpu_friction_drives_angular_velocity_like_the_cpu_reference() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU spin test");
+            return;
+        };
+        let material = ParticleMaterial {
+            linear_drag: 0.0,
+            cohesion: 0.0,
+            ..ParticleMaterial::default()
+        };
+        let initial = vec![Particle::new(
+            [0.0, 0.0495, 0.0],
+            [1.2, 0.0, 0.0],
+            0.05,
+            1.0,
+        )];
+        let collider = crate::collision::ground(0.0);
+        let mut cpu = ParticleWorld::new(initial.clone(), material, vec![collider]);
+        let mut gpu = GpuParticleWorld::new(&device, &queue, &initial, &material, &[collider]);
+        cpu.solver_mut().set_gravity([0.0; 3]);
+        gpu.set_gravity([0.0; 3]);
+        for _ in 0..30 {
+            cpu.step(DEFAULT_STEP_SECONDS);
+            gpu.step(DEFAULT_STEP_SECONDS);
+        }
+        let cpu_particle = cpu.particles()[0];
+        let gpu_particle = gpu.read_particles()[0];
+        let cpu_spin = cpu_particle.angular_velocity[2];
+        let gpu_spin = gpu_particle.angular_velocity[2];
+        assert!(
+            cpu_spin < -0.1 && gpu_spin < -0.1,
+            "friction did not spin both paths: CPU {cpu_spin}, GPU {gpu_spin}"
+        );
+        assert!(
+            (cpu_spin - gpu_spin).abs() < 0.35,
+            "angular velocity diverged too far: CPU {cpu_spin}, GPU {gpu_spin}"
+        );
+        for axis in 0..3 {
+            assert!(
+                (cpu_particle.position[axis] - gpu_particle.position[axis]).abs() < 3.0e-3,
+                "position mismatch on axis {axis}: CPU {:?}, GPU {:?}",
+                cpu_particle.position,
+                gpu_particle.position
+            );
+        }
+        let mut finite_cpu = cpu_particle
+            .orientation
+            .iter()
+            .all(|value| value.is_finite());
+        finite_cpu &= gpu_particle
+            .orientation
+            .iter()
+            .all(|value| value.is_finite());
+        assert!(finite_cpu, "friction produced a non-finite orientation");
+    }
+
+    #[test]
     fn gpu_moving_kinematic_body_matches_the_cpu_reference() {
         let Some((device, queue)) = test_device() else {
             eprintln!("no compute adapter; skipping GPU moving-body test");
             return;
         };
         let material = ParticleMaterial {
-            friction: 0.0,
+            static_friction: 0.0,
+            dynamic_friction: 0.0,
             linear_drag: 0.0,
             ..ParticleMaterial::default()
         };
@@ -932,7 +998,8 @@ mod tests {
             return;
         };
         let material = ParticleMaterial {
-            friction: 0.0,
+            static_friction: 0.0,
+            dynamic_friction: 0.0,
             linear_drag: 0.0,
             ..ParticleMaterial::default()
         };

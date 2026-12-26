@@ -1,31 +1,84 @@
-//! Material parameters for granular DEM contacts.
+//! Physical soil-material definitions shared by the CPU and GPU DEM paths.
 
-/// Properties shared by all particles in a [`crate::ParticleWorld`].
+/// Parameters of one bulk granular material.
 ///
-/// The defaults describe a dry, slightly damped sandy soil. Stiffness is deliberately in a
-/// game-friendly range: real soil grains are orders of magnitude stiffer, which would demand
-/// sub-millisecond time steps for a pile of thousands of grains.
+/// The model describes soil, sand, wet sand or gravel, not a visual texture. Render-side
+/// presets live in the application crate and never change these values. `cohesion` is the
+/// nominal tensile stress of a grain/grain contact in pascals; the solver multiplies it by
+/// the projected contact area of the two grains. `damping` is an additional dimensionless
+/// dashpot ratio on top of the restitution-derived normal damping.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ParticleMaterial {
-    /// Solid grain density in kg/m³. Mass follows from `density * sphere volume`.
+pub struct SoilMaterial {
+    /// Solid grain density in kg/m³.
     pub density: f32,
-    /// Linear normal contact stiffness in N/m.
-    pub normal_stiffness: f32,
-    /// Coulomb friction coefficient used for particle/particle and particle/solid contacts.
-    pub friction: f32,
-    /// Target restitution for a free two-particle collision, in `0..=1`.
+    /// Coefficient of friction while a contact sticks (Coulomb static limit).
+    pub static_friction: f32,
+    /// Coefficient of friction while a contact is already sliding.
+    pub dynamic_friction: f32,
+    /// Target normal restitution of an isolated collision in `0..=1`.
     pub restitution: f32,
+    /// Nominal grain/grain cohesion in pascals (N/m²); zero for clean gravel.
+    pub cohesion: f32,
+    /// Linear normal contact stiffness in N/m.
+    pub stiffness: f32,
+    /// Additional contact damping ratio in `0..=1`, added to the restitution damping.
+    pub damping: f32,
+    /// Dimensionless rolling-resistance coefficient opposing relative spin at a contact.
+    pub rolling_resistance: f32,
     /// Velocity-proportional air drag in 1/s.
     pub linear_drag: f32,
 }
 
-impl ParticleMaterial {
-    /// Dry sandy soil used by the demo and by the default material.
+impl SoilMaterial {
+    /// Granular loam used by the interactive demo: damp, cohesive and slightly rough.
     pub const DRY_SOIL: Self = Self {
         density: 1_600.0,
-        normal_stiffness: 36_000.0,
-        friction: 0.25,
-        restitution: 0.12,
+        static_friction: 0.55,
+        dynamic_friction: 0.38,
+        restitution: 0.10,
+        cohesion: 120.0,
+        stiffness: 36_000.0,
+        damping: 0.04,
+        rolling_resistance: 0.18,
+        linear_drag: 0.02,
+    };
+
+    /// Clean, cohesionless dry sand: lower stiffness, faster slip and little rolling loss.
+    pub const DRY_SAND: Self = Self {
+        density: 1_550.0,
+        static_friction: 0.52,
+        dynamic_friction: 0.37,
+        restitution: 0.08,
+        cohesion: 12.0,
+        stiffness: 32_000.0,
+        damping: 0.035,
+        rolling_resistance: 0.08,
+        linear_drag: 0.02,
+    };
+
+    /// Moist sand: denser, stiffer, much more cohesive and more resistant to rolling.
+    pub const WET_SAND: Self = Self {
+        density: 1_900.0,
+        static_friction: 0.70,
+        dynamic_friction: 0.48,
+        restitution: 0.03,
+        cohesion: 1_200.0,
+        stiffness: 42_000.0,
+        damping: 0.10,
+        rolling_resistance: 0.22,
+        linear_drag: 0.02,
+    };
+
+    /// Clean crushed gravel: angular, stronger elastic rebound and no cohesion.
+    pub const GRAVEL: Self = Self {
+        density: 1_700.0,
+        static_friction: 0.62,
+        dynamic_friction: 0.43,
+        restitution: 0.16,
+        cohesion: 0.0,
+        stiffness: 40_000.0,
+        damping: 0.03,
+        rolling_resistance: 0.14,
         linear_drag: 0.02,
     };
 
@@ -35,7 +88,7 @@ impl ParticleMaterial {
     }
 
     /// Damping ratio that gives the requested restitution for a linear spring-dashpot contact.
-    pub(crate) fn damping_ratio(&self) -> f32 {
+    fn restitution_damping_ratio(&self) -> f32 {
         if self.restitution <= 0.0 {
             return 1.0;
         }
@@ -47,9 +100,23 @@ impl ParticleMaterial {
         -log_e / (std::f32::consts::PI * std::f32::consts::PI + log_e * log_e).sqrt()
     }
 
+    /// Effective contact damping ratio used by the spring-dashpot normal law.
+    ///
+    /// Restitution gives the target rebound of an isolated collision. `damping` adds
+    /// viscoelastic loss on top of it so a wet, quiet pile can dissipate small oscillations
+    /// without pretending to be more elastic. The total is clamped to critical damping.
+    pub fn damping_ratio(&self) -> f32 {
+        (self.restitution_damping_ratio() + self.damping).clamp(0.0, 1.0)
+    }
+
     /// Dashpot coefficient for a contact with the given reduced mass.
-    pub(crate) fn normal_damping(&self, reduced_mass: f32) -> f32 {
-        2.0 * self.damping_ratio() * (self.normal_stiffness * reduced_mass).sqrt()
+    pub fn normal_damping(&self, reduced_mass: f32) -> f32 {
+        2.0 * self.damping_ratio() * (self.stiffness * reduced_mass).sqrt()
+    }
+
+    /// Nominal cohesive force of two touching grains with the smaller grain radius.
+    pub fn cohesion_force(&self, radius: f32) -> f32 {
+        self.cohesion * std::f32::consts::PI * radius * radius
     }
 
     /// Panics when a material would produce NaN or a non-dissipative simulation.
@@ -59,16 +126,36 @@ impl ParticleMaterial {
             "particle density must be positive"
         );
         assert!(
-            self.normal_stiffness.is_finite() && self.normal_stiffness > 0.0,
-            "normal stiffness must be positive"
+            self.stiffness.is_finite() && self.stiffness > 0.0,
+            "contact stiffness must be positive"
         );
         assert!(
-            self.friction.is_finite() && self.friction >= 0.0,
-            "friction must be finite and non-negative"
+            self.static_friction.is_finite() && self.static_friction >= 0.0,
+            "static friction must be finite and non-negative"
+        );
+        assert!(
+            self.dynamic_friction.is_finite() && self.dynamic_friction >= 0.0,
+            "dynamic friction must be finite and non-negative"
+        );
+        assert!(
+            self.dynamic_friction <= self.static_friction,
+            "dynamic friction must not exceed static friction"
         );
         assert!(
             self.restitution.is_finite() && (0.0..=1.0).contains(&self.restitution),
             "restitution must be in 0..=1"
+        );
+        assert!(
+            self.cohesion.is_finite() && self.cohesion >= 0.0,
+            "cohesion must be finite and non-negative"
+        );
+        assert!(
+            self.damping.is_finite() && (0.0..=1.0).contains(&self.damping),
+            "contact damping must be in 0..=1"
+        );
+        assert!(
+            self.rolling_resistance.is_finite() && (0.0..=1.0).contains(&self.rolling_resistance),
+            "rolling resistance must be in 0..=1"
         );
         assert!(
             self.linear_drag.is_finite() && self.linear_drag >= 0.0,
@@ -77,11 +164,45 @@ impl ParticleMaterial {
     }
 }
 
-impl Default for ParticleMaterial {
+impl Default for SoilMaterial {
     fn default() -> Self {
         Self::DRY_SOIL
     }
 }
+
+/// Built-in granular media. Visual material presets are deliberately a separate concept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoilPreset {
+    DrySoil,
+    DrySand,
+    WetSand,
+    Gravel,
+}
+
+impl SoilPreset {
+    pub const ALL: [Self; 4] = [Self::DrySoil, Self::DrySand, Self::WetSand, Self::Gravel];
+
+    pub fn material(self) -> SoilMaterial {
+        match self {
+            Self::DrySoil => SoilMaterial::DRY_SOIL,
+            Self::DrySand => SoilMaterial::DRY_SAND,
+            Self::WetSand => SoilMaterial::WET_SAND,
+            Self::Gravel => SoilMaterial::GRAVEL,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DrySoil => "Dry soil",
+            Self::DrySand => "Dry sand",
+            Self::WetSand => "Wet sand",
+            Self::Gravel => "Gravel",
+        }
+    }
+}
+
+/// Backwards-compatible name used by older particle integrations.
+pub type ParticleMaterial = SoilMaterial;
 
 #[cfg(test)]
 mod tests {
@@ -95,27 +216,69 @@ mod tests {
     }
 
     #[test]
-    fn dry_soil_defaults_are_valid_and_a_sphere_mass_uses_density() {
-        let material = ParticleMaterial::default();
+    fn soil_material_defaults_expose_every_physical_parameter() {
+        let material = SoilMaterial::default();
         material.validate();
 
         assert_close(material.mass_for_radius(0.06), 1.447_641, 1.0e-5);
         assert_close(material.density, 1_600.0, 0.0);
+        assert!(material.static_friction > material.dynamic_friction);
+        assert!(material.cohesion > 0.0);
+        assert!(material.rolling_resistance > 0.0);
+        assert!(material.damping_ratio() > material.restitution_damping_ratio());
     }
 
     #[test]
     fn damping_ratio_matches_restitution_conventions() {
-        let elastic = ParticleMaterial {
+        let elastic = SoilMaterial {
             restitution: 1.0,
-            ..ParticleMaterial::DRY_SOIL
+            damping: 0.0,
+            ..SoilMaterial::DRY_SOIL
         };
-        let no_bounce = ParticleMaterial {
+        let no_bounce = SoilMaterial {
             restitution: 0.0,
-            ..ParticleMaterial::DRY_SOIL
+            damping: 0.0,
+            ..SoilMaterial::DRY_SOIL
         };
 
         assert!(elastic.damping_ratio().abs() < 1.0e-6);
         assert!(no_bounce.damping_ratio() > 0.99);
-        assert!(ParticleMaterial::default().damping_ratio() > 0.4);
+        assert!(SoilMaterial::default().damping_ratio() > 0.4);
+        assert_eq!(
+            SoilMaterial::default().damping_ratio(),
+            SoilMaterial::DRY_SOIL.damping_ratio()
+        );
+    }
+
+    #[test]
+    fn soil_presets_are_valid_distinct_and_order_friction_correctly() {
+        let mut densities = Vec::new();
+        for preset in SoilPreset::ALL {
+            let material = preset.material();
+            material.validate();
+            assert!(!preset.name().is_empty());
+            assert!(material.static_friction >= material.dynamic_friction);
+            densities.push(material.density);
+        }
+        let presets = std::hint::black_box(SoilPreset::ALL);
+        let dry_soil = presets[0].material();
+        let dry_sand = presets[1].material();
+        let wet_sand = presets[2].material();
+        assert!(wet_sand.density > dry_sand.density);
+        assert!(wet_sand.cohesion > dry_soil.cohesion);
+        assert!(dry_sand.cohesion < dry_soil.cohesion);
+        assert_eq!(SoilMaterial::GRAVEL.cohesion, 0.0);
+        assert!(densities.windows(2).any(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    #[should_panic(expected = "dynamic friction")]
+    fn dynamic_friction_cannot_exceed_static_friction() {
+        SoilMaterial {
+            static_friction: 0.2,
+            dynamic_friction: 0.3,
+            ..SoilMaterial::DRY_SOIL
+        }
+        .validate();
     }
 }

@@ -53,6 +53,15 @@ const INITIAL_GROUND_INSTANCE_CAPACITY: usize = 8;
 const DUST_WORKGROUP_SIZE: u32 = 64;
 const CULL_WORKGROUP_SIZE: u32 = 64;
 const MAX_EFFECT_FRAME_SECONDS: f32 = 0.05;
+/// Coarse renderer-owned visual soil skin. The physical DEM particles are unchanged.
+const SOIL_SURFACE_GRID_SIZE: u32 = 192;
+const SOIL_SURFACE_HALF_EXTENT: f32 = 4.6;
+const SOIL_SURFACE_CELL_SIZE: f32 =
+    (SOIL_SURFACE_HALF_EXTENT * 2.0) / SOIL_SURFACE_GRID_SIZE as f32;
+const SOIL_SURFACE_SPLAT_RADIUS: f32 = 0.105;
+const SOIL_SURFACE_TOP_FRACTION: f32 = 0.15;
+const SOIL_SURFACE_MAX_SPEED: f32 = 0.5;
+const SOIL_SURFACE_VERTEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE * 6;
 
 /// One LOD level is a pair of smooth-sphere segments; level 0 is the full mesh.
 const SPHERE_LOD_SEGMENTS: [(u32, u32); PARTICLE_LOD_COUNT] = [(20, 10), (12, 6), (8, 4)];
@@ -77,15 +86,24 @@ struct ParticleFrameUniform {
     materials: [ParticleMaterialGpu; PARTICLE_MATERIAL_COUNT],
 }
 
+/// Parameters shared by the soil-surface splat compute shader and its Rust setup.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct SoilSurfaceParams {
+    grid: [f32; 4],
+    surface: [f32; 4],
+}
+
 const _: () = {
     assert!(size_of::<ParticleFrameUniform>() == 592);
     assert!(size_of::<ParticleMaterialGpu>() == 80);
     assert!(std::mem::offset_of!(ParticleFrameUniform, shadow_view_proj) == 64);
     assert!(std::mem::offset_of!(ParticleFrameUniform, materials) == 272);
-    assert!(std::mem::size_of::<Particle>() == 32);
+    assert!(std::mem::size_of::<Particle>() == 64);
     assert!(std::mem::size_of::<ParticleAppearance>() == 16);
     assert!(std::mem::size_of::<DrawIndexedIndirectArgs>() == 20);
     assert!(std::mem::size_of::<DustParticleGpu>() == 64);
+    assert!(std::mem::size_of::<SoilSurfaceParams>() == 32);
 };
 
 /// Four `vec4<f32>` values matching `DustParticle` in `dust.wgsl` (64 bytes).
@@ -122,14 +140,20 @@ pub struct ParticleGpuRenderer {
     dust_integrate_bind_group_layout: wgpu::BindGroupLayout,
     dust_draw_bind_group_layout: wgpu::BindGroupLayout,
     scene_depth_bind_group_layout: wgpu::BindGroupLayout,
+    soil_surface_compute_bind_group_layout: wgpu::BindGroupLayout,
+    soil_surface_draw_bind_group: wgpu::BindGroup,
 
     particle_pipeline: wgpu::RenderPipeline,
     ground_pipeline: wgpu::RenderPipeline,
+    soil_surface_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     dust_pipeline: wgpu::RenderPipeline,
     cull_pipeline: wgpu::ComputePipeline,
     dust_emit_pipeline: wgpu::ComputePipeline,
     dust_integrate_pipeline: wgpu::ComputePipeline,
+    soil_surface_splat_pipeline: wgpu::ComputePipeline,
+    soil_surface_params_buffer: wgpu::Buffer,
+    soil_surface_params_bind_group: wgpu::BindGroup,
 
     cube_vertex_buffer: wgpu::Buffer,
     cube_index_buffer: wgpu::Buffer,
@@ -154,6 +178,8 @@ pub struct ParticleGpuRenderer {
     previous_velocity_capacity: usize,
     dust_particles_buffer: wgpu::Buffer,
     dust_state_buffer: wgpu::Buffer,
+    soil_surface_heights_buffer: wgpu::Buffer,
+    soil_surface_density_buffer: wgpu::Buffer,
     last_particle_count: Option<usize>,
     pending_reset: bool,
     frame_counter: u32,
@@ -193,6 +219,17 @@ impl ParticleGpuRenderer {
             label: Some("GPU dust billboard shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/dust_render.wgsl").into()),
         });
+        let soil_surface_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Continuous visual soil-surface shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/soil_surface.wgsl").into()),
+        });
+        let soil_surface_compute_shader =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Visual soil-surface splat shader"),
+                source: wgpu::ShaderSource::Wgsl(
+                    include_str!("shaders/soil_surface_compute.wgsl").into(),
+                ),
+            });
 
         let frame_layout = bind_group_layout(
             &device,
@@ -254,6 +291,32 @@ impl ParticleGpuRenderer {
             "Scene depth sampling layout",
             &[shadow_texture_entry(0, wgpu::ShaderStages::FRAGMENT)],
         );
+        let soil_surface_params_layout = bind_group_layout(
+            &device,
+            "Soil surface params layout",
+            &[uniform_entry(
+                0,
+                wgpu::ShaderStages::COMPUTE,
+                size_of::<SoilSurfaceParams>() as u64,
+            )],
+        );
+        let soil_surface_compute_storage_layout = bind_group_layout(
+            &device,
+            "Soil surface splat storage layout",
+            &[
+                storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+            ],
+        );
+        let soil_surface_draw_layout = bind_group_layout(
+            &device,
+            "Soil surface draw storage layout",
+            &[
+                storage_entry(0, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(1, wgpu::ShaderStages::VERTEX, true),
+            ],
+        );
 
         let particle_pipeline_layout = pipeline_layout(
             &device,
@@ -289,6 +352,19 @@ impl ParticleGpuRenderer {
             &device,
             "Dust draw pipeline layout",
             &[&frame_layout, &dust_draw_layout, &scene_depth_layout],
+        );
+        let soil_surface_pipeline_layout = pipeline_layout(
+            &device,
+            "Continuous visual soil-surface pipeline layout",
+            &[&frame_layout, &soil_surface_draw_layout, &shadow_layout],
+        );
+        let soil_surface_splat_pipeline_layout = pipeline_layout(
+            &device,
+            "Soil surface splat pipeline layout",
+            &[
+                &soil_surface_params_layout,
+                &soil_surface_compute_storage_layout,
+            ],
         );
 
         let opaque_target = [Some(wgpu::ColorTargetState {
@@ -353,6 +429,33 @@ impl ParticleGpuRenderer {
             multiview: None,
             cache: None,
         });
+
+        let soil_surface_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Continuous visual soil-surface pipeline"),
+                layout: Some(&soil_surface_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &soil_surface_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: primitive_state(Some(wgpu::Face::Back)),
+                depth_stencil: Some(depth_stencil_state(
+                    true,
+                    wgpu::CompareFunction::Less,
+                    wgpu::DepthBiasState::default(),
+                )),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &soil_surface_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &opaque_target,
+                }),
+                multiview: None,
+                cache: None,
+            });
 
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Particle shadow-map pipeline"),
@@ -425,6 +528,13 @@ impl ParticleGpuRenderer {
             &dust_integrate_pipeline_layout,
             &dust_shader,
             "integrate_dust",
+        );
+        let soil_surface_splat_pipeline = compute_pipeline(
+            &device,
+            "Soil surface splat compute pipeline",
+            &soil_surface_splat_pipeline_layout,
+            &soil_surface_compute_shader,
+            "splat_surface",
         );
 
         let frame_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -574,6 +684,60 @@ impl ParticleGpuRenderer {
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
         );
+        let soil_surface_cells = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE;
+        let soil_surface_heights_buffer = create_zero_buffer(
+            &device,
+            "Visual soil-surface height columns",
+            soil_surface_cells as usize * size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let soil_surface_density_buffer = create_zero_buffer(
+            &device,
+            "Visual soil-surface column occupancy",
+            soil_surface_cells as usize * size_of::<u32>(),
+            wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        );
+        let soil_surface_params = SoilSurfaceParams {
+            grid: [
+                SOIL_SURFACE_HALF_EXTENT,
+                SOIL_SURFACE_CELL_SIZE,
+                SOIL_SURFACE_CELL_SIZE.recip(),
+                SOIL_SURFACE_SPLAT_RADIUS,
+            ],
+            surface: [SOIL_SURFACE_TOP_FRACTION, 0.0, SOIL_SURFACE_MAX_SPEED, 0.0],
+        };
+        let soil_surface_params_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Visual soil-surface splat params"),
+                contents: bytemuck::bytes_of(&soil_surface_params),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let soil_surface_params_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Soil surface params bind group"),
+            layout: &soil_surface_params_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: soil_surface_params_buffer.as_entire_binding(),
+            }],
+        });
+        let soil_surface_draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Soil surface draw bind group"),
+            layout: &soil_surface_draw_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: soil_surface_heights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: soil_surface_density_buffer.as_entire_binding(),
+                },
+            ],
+        });
 
         Self {
             device,
@@ -588,13 +752,19 @@ impl ParticleGpuRenderer {
             dust_integrate_bind_group_layout: dust_integrate_layout,
             dust_draw_bind_group_layout: dust_draw_layout,
             scene_depth_bind_group_layout: scene_depth_layout,
+            soil_surface_compute_bind_group_layout: soil_surface_compute_storage_layout,
+            soil_surface_draw_bind_group,
             particle_pipeline,
             ground_pipeline,
+            soil_surface_pipeline,
             shadow_pipeline,
             dust_pipeline,
             cull_pipeline,
             dust_emit_pipeline,
             dust_integrate_pipeline,
+            soil_surface_splat_pipeline,
+            soil_surface_params_buffer,
+            soil_surface_params_bind_group,
             cube_vertex_buffer,
             cube_index_buffer,
             ground_instance_buffer,
@@ -615,6 +785,8 @@ impl ParticleGpuRenderer {
             previous_velocity_capacity: INITIAL_PREVIOUS_VELOCITY_CAPACITY,
             dust_particles_buffer,
             dust_state_buffer,
+            soil_surface_heights_buffer,
+            soil_surface_density_buffer,
             last_particle_count: None,
             pending_reset: true,
             frame_counter: 0,
@@ -700,6 +872,25 @@ impl ParticleGpuRenderer {
         );
         self.queue
             .write_buffer(&self.frame_uniform_buffer, 0, bytemuck::bytes_of(&frame));
+        let soil_surface_params = SoilSurfaceParams {
+            grid: [
+                SOIL_SURFACE_HALF_EXTENT,
+                SOIL_SURFACE_CELL_SIZE,
+                SOIL_SURFACE_CELL_SIZE.recip(),
+                SOIL_SURFACE_SPLAT_RADIUS,
+            ],
+            surface: [
+                SOIL_SURFACE_TOP_FRACTION,
+                particle_count as f32,
+                SOIL_SURFACE_MAX_SPEED,
+                0.0,
+            ],
+        };
+        self.queue.write_buffer(
+            &self.soil_surface_params_buffer,
+            0,
+            bytemuck::bytes_of(&soil_surface_params),
+        );
         self.queue.write_buffer(
             &self.bucket_indirect_buffer,
             0,
@@ -733,6 +924,25 @@ impl ParticleGpuRenderer {
                 },
             ],
         });
+        let soil_surface_compute_bind_group =
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Soil surface splat storage bind group"),
+                layout: &self.soil_surface_compute_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: particle_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.soil_surface_heights_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.soil_surface_density_buffer.as_entire_binding(),
+                    },
+                ],
+            });
         let cull_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Particle culling bind group"),
             layout: &self.cull_bind_group_layout,
@@ -809,6 +1019,8 @@ impl ParticleGpuRenderer {
         }
         // The ring cursor survives between frames; only the per-frame emission budget resets.
         encoder.clear_buffer(&self.dust_state_buffer, 0, Some(size_of::<u32>() as u64));
+        encoder.clear_buffer(&self.soil_surface_heights_buffer, 0, None);
+        encoder.clear_buffer(&self.soil_surface_density_buffer, 0, None);
 
         if particle_count > 0 {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -833,6 +1045,10 @@ impl ParticleGpuRenderer {
             compute.set_pipeline(&self.cull_pipeline);
             compute.set_bind_group(0, &self.frame_bind_group, &[]);
             compute.set_bind_group(1, &cull_bind_group, &[]);
+            compute.dispatch_workgroups(particle_workgroups, 1, 1);
+            compute.set_pipeline(&self.soil_surface_splat_pipeline);
+            compute.set_bind_group(0, &self.soil_surface_params_bind_group, &[]);
+            compute.set_bind_group(1, &soil_surface_compute_bind_group, &[]);
             compute.dispatch_workgroups(particle_workgroups, 1, 1);
         }
 
@@ -910,6 +1126,16 @@ impl ParticleGpuRenderer {
                 world_pass
                     .set_index_buffer(self.cube_index_buffer.slice(..), wgpu::IndexFormat::Uint16);
                 world_pass.draw_indexed(0..INDEX_COUNT, 0, 0..ground_instance_count as u32);
+            }
+
+            // A coarse renderer-owned soil skin fills the crevices between settled grains.
+            // It is purely visual and never feeds back into DEM contacts or sleep.
+            if particle_count > 0 {
+                world_pass.set_pipeline(&self.soil_surface_pipeline);
+                world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                world_pass.set_bind_group(1, &self.soil_surface_draw_bind_group, &[]);
+                world_pass.set_bind_group(2, &self.shadow_only_bind_group, &[]);
+                world_pass.draw(0..SOIL_SURFACE_VERTEX_COUNT, 0..1);
             }
 
             if particle_count > 0 {
@@ -1387,5 +1613,152 @@ fn ground_instance_layout() -> wgpu::VertexBufferLayout<'static> {
         array_stride: size_of::<InstanceRaw>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &INSTANCE_ATTRIBUTES,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("SIMP Engine visual-surface test device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .ok()
+    }
+
+    fn read_u32(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) -> Vec<u32> {
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Visual soil-surface test readback"),
+            size: source.size(),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, source.size());
+        queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = sender.send(result);
+        });
+        device
+            .poll(wgpu::PollType::Wait)
+            .expect("failed to wait for visual-surface readback");
+        receiver
+            .recv()
+            .expect("visual-surface map callback dropped")
+            .expect("failed to map visual-surface buffer");
+        let pixels = bytemuck::cast_slice::<u8, u32>(&slice.get_mapped_range()).to_vec();
+        staging.unmap();
+        pixels
+    }
+
+    #[test]
+    fn visual_soil_surface_is_populated_by_slow_settled_grains() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping visual soil-surface test");
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let mut particles =
+            simp_particles::pour_pile(1_024, 0.065, &simp_particles::SoilMaterial::default(), 0.0);
+        // Freeze a near-floor cloud so this visual-only test does not depend on DEM timing.
+        for (index, particle) in particles.iter_mut().enumerate() {
+            particle.position = [
+                (index % 32) as f32 * 0.105 - 1.6,
+                0.065,
+                (index / 32) as f32 * 0.105 - 1.6,
+            ];
+            particle.velocity = [0.0; 3];
+        }
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Visual soil test target"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 256,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let make_depth = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 256,
+                    height: 256,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let depth = make_depth("Visual soil test depth");
+        let depth_copy = make_depth("Visual soil test depth copy");
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_copy_view = depth_copy.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        renderer.render_world(
+            &mut encoder,
+            ParticleRenderSource::Cpu(&particles),
+            &[],
+            &target_view,
+            &depth,
+            &depth_view,
+            &depth_copy,
+            &depth_copy_view,
+            256,
+            256,
+            1.0,
+            wgpu::Color::BLACK,
+        );
+        queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::PollType::Wait).expect("GPU wait failed");
+
+        let density = read_u32(&device, &queue, &renderer.soil_surface_density_buffer);
+        let heights = read_u32(&device, &queue, &renderer.soil_surface_heights_buffer);
+        let occupied = density.iter().filter(|value| **value > 0).count();
+        let visible = density.iter().filter(|value| **value >= 4).count();
+        let max_height = heights
+            .iter()
+            .map(|bits| f32::from_bits(*bits))
+            .fold(0.0_f32, f32::max);
+        eprintln!(
+            "visual soil surface: occupied={occupied}, dense={visible}, max_height={max_height}"
+        );
+        assert!(
+            occupied > 1_500,
+            "soil surface splat did not cover the pile"
+        );
+        assert!(
+            visible > 500,
+            "no column reached the visual visibility threshold"
+        );
+        assert!(max_height > 0.04, "soil surface lies below the grains");
     }
 }

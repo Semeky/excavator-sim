@@ -266,7 +266,8 @@ mod tests {
             return;
         };
         let material = ParticleMaterial {
-            friction: 0.0,
+            static_friction: 0.0,
+            dynamic_friction: 0.0,
             linear_drag: 0.0,
             ..ParticleMaterial::default()
         };

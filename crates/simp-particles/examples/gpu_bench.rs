@@ -59,11 +59,12 @@ fn main() {
             assert!(world.gravity()[1] < 0.0);
             let diagnostics = diagnostics(&states);
             println!(
-                "t={:5.2}s  ke={:9.3} J  vmax={:7.3}  vmean={:7.4}  y=[{:6.2}, {:6.2}]  contacted={}  asleep={}",
+                "t={:5.2}s  ke={:9.3} J  vmax={:7.3}  vmean={:7.4}  spinmax={:6.3}  y=[{:6.2}, {:6.2}]  contacted={}  asleep={}",
                 step as f32 * DEFAULT_STEP_SECONDS,
                 diagnostics.kinetic_energy,
                 diagnostics.max_speed,
                 diagnostics.mean_speed,
+                diagnostics.max_spin_speed,
                 diagnostics.min_y,
                 diagnostics.max_y,
                 contacted,
@@ -83,6 +84,7 @@ fn main() {
 struct Diagnostics {
     kinetic_energy: f32,
     max_speed: f32,
+    max_spin_speed: f32,
     mean_speed: f32,
     min_y: f32,
     max_y: f32,
@@ -91,18 +93,24 @@ struct Diagnostics {
 fn diagnostics(particles: &[Particle]) -> Diagnostics {
     let mut kinetic_energy = 0.0;
     let mut max_speed = 0.0_f32;
+    let mut max_spin_speed = 0.0_f32;
     let mut speed_sum = 0.0;
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
     for particle in particles {
         assert!(
             particle.position.iter().all(|value| value.is_finite())
-                && particle.velocity.iter().all(|value| value.is_finite()),
+                && particle.velocity.iter().all(|value| value.is_finite())
+                && particle
+                    .angular_velocity
+                    .iter()
+                    .all(|value| value.is_finite()),
             "GPU simulation produced a non-finite particle state"
         );
         kinetic_energy += particle.kinetic_energy();
         let speed = particle.speed();
         max_speed = max_speed.max(speed);
+        max_spin_speed = max_spin_speed.max(particle.angular_speed() * particle.radius);
         speed_sum += speed;
         min_y = min_y.min(particle.position[1]);
         max_y = max_y.max(particle.position[1]);
@@ -110,6 +118,7 @@ fn diagnostics(particles: &[Particle]) -> Diagnostics {
     Diagnostics {
         kinetic_energy,
         max_speed,
+        max_spin_speed,
         mean_speed: speed_sum / particles.len() as f32,
         min_y,
         max_y,

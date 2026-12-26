@@ -11,6 +11,9 @@ struct Particle {
     radius: f32,
     velocity: vec3<f32>,
     mass: f32,
+    orientation: vec4<f32>,
+    angular_velocity: vec3<f32>,
+    clump_seed: u32,
 }
 
 struct ParticleMaterial {

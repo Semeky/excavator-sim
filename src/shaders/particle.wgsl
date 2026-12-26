@@ -13,6 +13,9 @@ struct Particle {
     radius: f32,
     velocity: vec3<f32>,
     mass: f32,
+    orientation: vec4<f32>,
+    angular_velocity: vec3<f32>,
+    clump_seed: u32,
 }
 
 struct Appearance {
@@ -155,20 +158,137 @@ fn value_noise3(position: vec3<f32>) -> f32 {
     return mix(mix(x00, x10, blend.y), mix(x01, x11, blend.y), blend.z);
 }
 
-// Sand and soil start from a sphere. Radial value-noise displacement turns that sphere into
-// a subtly pitted grain or an irregular clod while every vertex stays inside the unit sphere.
-fn smooth_grain_position(direction: vec3<f32>, seed: u32, material: u32) -> vec3<f32> {
-    let unit = normalize(direction);
-    let p = unit * 2.4 + detail_seed_offset(seed);
-    let lumps = 0.62 * value_noise3(p)
-        + 0.38 * value_noise3(p * 2.17 + vec3<f32>(5.3, 11.7, 2.9));
-    let base_amplitude = select(select(0.0, 0.17, material == 1u), 0.055, material == 0u);
-    let variation = mix(0.72, 1.18, f32((seed >> 25u) & 0x3Fu) / 63.0);
-    return unit * (1.0 - base_amplitude * variation * (1.0 - lumps));
+fn clump_random(seed: u32, salt: u32) -> f32 {
+    return f32(mix32(seed ^ salt) >> 8u) / 16777216.0;
 }
 
-fn smooth_grain_normal(direction: vec3<f32>, seed: u32, material: u32) -> vec3<f32> {
+fn mix32(value: u32) -> u32 {
+    var mixed = value;
+    mixed = mixed ^ (mixed >> 16u);
+    mixed = mixed * 0x7feb352du;
+    mixed = mixed ^ (mixed >> 15u);
+    mixed = mixed * 0x846ca68bu;
+    mixed = mixed ^ (mixed >> 16u);
+    return mixed;
+}
+
+// Up to four overlapping spheres form one grain. Every lobe stays inside the unit-radius
+// physical contact proxy, so angular clumps never inflate collision volume or pile height.
+// Slot zero is the core; slots one to three add lobes along seeded, jittered X/Y/Z axes.
+fn clump_lobe(seed: u32, slot: u32) -> vec4<f32> {
+    if (slot == 0u) {
+        let center = vec3<f32>(
+            clump_random(seed, 0x101u) - 0.5,
+            clump_random(seed, 0x111u) - 0.5,
+            clump_random(seed, 0x121u) - 0.5,
+        ) * 0.10;
+        return vec4<f32>(center, mix(0.60, 0.70, clump_random(seed, 0x131u)));
+    }
+    let lobe_count = 2u + (mix32(seed ^ 0x51u) % 3u);
+    if (slot >= lobe_count) {
+        return vec4<f32>(0.0);
+    }
+    let signed_axis = select(-1.0, 1.0, clump_random(seed, 0x200u + slot * 13u) > 0.5);
+    var axis = vec3<f32>(0.0, 0.0, 0.0);
+    var jitter = vec3<f32>(
+        clump_random(seed, 0x301u + slot * 17u) - 0.5,
+        clump_random(seed, 0x321u + slot * 17u) - 0.5,
+        clump_random(seed, 0x341u + slot * 17u) - 0.5,
+    ) * 0.9;
+    if (slot == 1u) {
+        axis = vec3<f32>(signed_axis, 0.0, 0.0);
+        jitter.x = 0.0;
+    } else if (slot == 2u) {
+        axis = vec3<f32>(0.0, signed_axis, 0.0);
+        jitter.y = 0.0;
+    } else {
+        axis = vec3<f32>(0.0, 0.0, signed_axis);
+        jitter.z = 0.0;
+    }
+    let direction = normalize(axis + jitter);
+    let distance = mix(0.19, 0.37, clump_random(seed, 0x401u + slot * 19u));
+    let radius = min(
+        mix(0.29, 0.44, clump_random(seed, 0x421u + slot * 19u)),
+        0.94 - distance,
+    );
+    return vec4<f32>(direction * distance, radius);
+}
+
+fn clump_surface(direction: vec3<f32>, seed: u32) -> vec3<f32> {
     let unit = normalize(direction);
+    var best_distance = 0.0;
+    for (var slot = 0u; slot < 4u; slot = slot + 1u) {
+        let lobe = clump_lobe(seed, slot);
+        if (lobe.w > 0.0) {
+            let projected = dot(lobe.xyz, unit);
+            let discriminant = lobe.w * lobe.w - dot(lobe.xyz, lobe.xyz)
+                + projected * projected;
+            if (discriminant > 0.0) {
+                best_distance = max(best_distance, projected + sqrt(discriminant));
+            }
+        }
+    }
+    return unit * best_distance;
+}
+
+// The mesh is a sphere of directions, so the vertex shader can evaluate the outer envelope
+// of the overlapping-sphere union analytically. Sand and soil add a small inward radial
+// perturbation (pits and compacted facets) while angular gravel/stone keeps exposed lobes.
+fn clumped_grain_position(
+    direction: vec3<f32>,
+    clump_seed: u32,
+    detail_seed: u32,
+    material: u32,
+) -> vec3<f32> {
+    let unit = normalize(direction);
+    let surface = clump_surface(unit, clump_seed);
+    if (material >= 2u) {
+        return surface;
+    }
+    let p = unit * 2.4 + detail_seed_offset(detail_seed);
+    let lumps = 0.62 * value_noise3(p)
+        + 0.38 * value_noise3(p * 2.17 + vec3<f32>(5.3, 11.7, 2.9));
+    let amplitude = select(0.045, 0.085, material == 1u);
+    let variation = mix(0.72, 1.18, f32((detail_seed >> 25u) & 0x3Fu) / 63.0);
+    return surface * (1.0 - amplitude * variation * (1.0 - lumps));
+}
+
+fn particle_local_position(
+    input_position: vec3<f32>,
+    clump_seed: u32,
+    appearance: Appearance,
+) -> vec3<f32> {
+    let position = clumped_grain_position(
+        input_position,
+        clump_seed,
+        appearance.seed,
+        appearance.material,
+    );
+    return position * shape_axes(appearance);
+}
+
+fn particle_world_position(
+    local_position: vec3<f32>,
+    particle: Particle,
+    appearance: Appearance,
+) -> vec3<f32> {
+    let rotated = quat_rotate_particle(particle.orientation, local_position);
+    return particle.position + rotated * (appearance.size_scale * particle.radius);
+}
+
+fn quat_rotate_particle(quaternion: vec4<f32>, vector: vec3<f32>) -> vec3<f32> {
+    let imaginary = quaternion.xyz;
+    let doubled_cross = 2.0 * cross(imaginary, vector);
+    return vector + quaternion.w * doubled_cross + cross(imaginary, doubled_cross);
+}
+
+fn particle_world_normal(
+    input_position: vec3<f32>,
+    input_normal: vec3<f32>,
+    particle: Particle,
+    appearance: Appearance,
+) -> vec3<f32> {
+    let unit = normalize(input_position);
     let reference = select(
         vec3<f32>(0.0, 0.0, 1.0),
         vec3<f32>(1.0, 0.0, 0.0),
@@ -176,62 +296,54 @@ fn smooth_grain_normal(direction: vec3<f32>, seed: u32, material: u32) -> vec3<f
     );
     let tangent = normalize(cross(reference, unit));
     let bitangent = cross(unit, tangent);
-    let epsilon = 0.045;
-    let center = smooth_grain_position(unit, seed, material);
-    let along_tangent = smooth_grain_position(
+    let epsilon = 0.06;
+    let center = clumped_grain_position(
+        unit,
+        particle.clump_seed,
+        appearance.seed,
+        appearance.material,
+    );
+    let along_tangent = clumped_grain_position(
         normalize(unit + tangent * epsilon),
-        seed,
-        material,
+        particle.clump_seed,
+        appearance.seed,
+        appearance.material,
     );
-    let along_bitangent = smooth_grain_position(
+    let along_bitangent = clumped_grain_position(
         normalize(unit + bitangent * epsilon),
-        seed,
-        material,
+        particle.clump_seed,
+        appearance.seed,
+        appearance.material,
     );
-    return normalize(cross(along_tangent - center, along_bitangent - center));
-}
-
-fn particle_local_position(input_position: vec3<f32>, appearance: Appearance) -> vec3<f32> {
-    var position = input_position;
-    if appearance.material < 2u {
-        position = smooth_grain_position(input_position, appearance.seed, appearance.material);
-    }
-    return position * shape_axes(appearance);
-}
-
-fn particle_world_position(local_position: vec3<f32>, particle: Particle, appearance: Appearance) -> vec3<f32> {
-    let rotated = rotate_axis_angle(
-        local_position,
-        shape_rotation_axis(appearance.seed),
-        shape_rotation_angle(appearance.seed),
-    );
-    return particle.position + rotated * (appearance.size_scale * particle.radius);
-}
-
-fn particle_world_normal(input_normal: vec3<f32>, appearance: Appearance) -> vec3<f32> {
-    var local_normal = input_normal;
-    if appearance.material < 2u {
-        local_normal = smooth_grain_normal(input_normal, appearance.seed, appearance.material);
+    let analytic = normalize(cross(
+        along_tangent - center,
+        along_bitangent - center,
+    ));
+    var local_normal = analytic;
+    if (appearance.material >= 2u) {
+        // Keep the faceted silhouette's normal variation on gravel and stone.
+        local_normal = normalize(analytic * 0.8 + input_normal * 0.2);
     }
     let local = local_normal / shape_axes(appearance);
-    return normalize(rotate_axis_angle(
-        local,
-        shape_rotation_axis(appearance.seed),
-        shape_rotation_angle(appearance.seed),
-    ));
+    return normalize(quat_rotate_particle(particle.orientation, local));
 }
 
 @vertex
 fn vs_main(input: VertexInput) -> VertexOutput {
     let particle = particles[input.particle_index];
     let appearance = appearances[input.particle_index];
-    let grain_local = particle_local_position(input.position, appearance);
+    let grain_local = particle_local_position(input.position, particle.clump_seed, appearance);
     let world_position = particle_world_position(grain_local, particle, appearance);
 
     var output: VertexOutput;
     output.clip_position = frame.view_proj * vec4<f32>(world_position, 1.0);
     output.world_position = world_position;
-    output.world_normal = particle_world_normal(input.normal, appearance);
+    output.world_normal = particle_world_normal(
+        input.position,
+        input.normal,
+        particle,
+        appearance,
+    );
     output.material_index = f32(appearance.material);
     output.grain_seed = appearance.seed;
     output.detail_position = grain_local;
@@ -242,7 +354,7 @@ fn vs_main(input: VertexInput) -> VertexOutput {
 fn vs_shadow(input: VertexInput) -> ShadowOutput {
     let particle = particles[input.particle_index];
     let appearance = appearances[input.particle_index];
-    let grain_local = particle_local_position(input.position, appearance);
+    let grain_local = particle_local_position(input.position, particle.clump_seed, appearance);
     let world_position = particle_world_position(grain_local, particle, appearance);
 
     var output: ShadowOutput;

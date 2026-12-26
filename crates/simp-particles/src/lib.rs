@@ -1,4 +1,4 @@
-//! `simp-particles` — a self-contained soft-sphere DEM subsystem for SIMP Engine.
+//! `simp-particles` — a self-contained clump-grain DEM subsystem for SIMP Engine.
 //!
 //! The CPU path in this crate is always available and has no graphics dependency. Enabling
 //! the `gpu` feature adds a wgpu compute backend which evaluates the same contact law on the
@@ -11,6 +11,7 @@
 
 mod math;
 
+pub mod clump;
 pub mod collision;
 pub mod grid;
 pub mod material;
@@ -21,12 +22,13 @@ pub mod world;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
+pub use clump::{clump_seed_for_index, clump_shape, ClumpShape, ClumpSphere};
 pub use collision::{
     contact_with, ground, tray_colliders, ObbCollider, ParticleCollider, ParticleContactBody,
     PlaneCollider, SurfaceContact,
 };
 pub use grid::SpatialGrid;
-pub use material::ParticleMaterial;
+pub use material::{ParticleMaterial, SoilMaterial, SoilPreset};
 pub use particle::Particle;
 pub use solver::{DemSolver, ParticleBodyImpulse, STANDARD_GRAVITY};
 pub use world::{ParticleDiagnostics, ParticleWorld};
@@ -99,7 +101,8 @@ pub fn pour_pile(
                     base_y - layer as f32 * spacing + jitter(&mut rng) * 0.2,
                     (z as f32 - mid) * spacing + jitter(&mut rng),
                 ];
-                let mut particle = Particle::from_material(position, radius, material);
+                let mut particle = Particle::from_material(position, radius, material)
+                    .with_clump_seed(clump_seed_for_index(index as u32));
                 particle.velocity = [
                     (rng.next_f32() - 0.5) * 0.25,
                     -0.15,
