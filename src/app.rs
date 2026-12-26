@@ -96,9 +96,10 @@ impl SimpApp {
 
         let size = window.inner_size();
         match Renderer::new(window.clone(), size.width, size.height) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
                 let particles = ParticleDemo::gpu(renderer.device(), renderer.queue());
                 let particle_count = particles.particle_count();
+                renderer.reset_particle_effects();
                 self.window = Some(window.clone());
                 self.renderer = Some(renderer);
                 self.particles = Some(particles);
@@ -199,7 +200,7 @@ impl SimpApp {
     }
 
     fn switch_mode(&mut self, mode: DemoMode) {
-        let Some(renderer) = self.renderer.as_ref() else {
+        let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
         match mode {
@@ -214,6 +215,7 @@ impl SimpApp {
                     particles.particle_count()
                 );
                 self.particles = Some(particles);
+                renderer.reset_particle_effects();
             }
             DemoMode::ParticlesGpu => {
                 let particles = ParticleDemo::gpu(renderer.device(), renderer.queue());
@@ -223,6 +225,7 @@ impl SimpApp {
                     particles.particle_count()
                 );
                 self.particles = Some(particles);
+                renderer.reset_particle_effects();
             }
         }
         self.mode = mode;

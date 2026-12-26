@@ -38,12 +38,24 @@ struct Collider {
     frame: vec4<f32>,
 }
 
+struct Body {
+    collider: Collider,
+    // xyz = centre of mass, w = inverse mass (zero for static or kinematic bodies).
+    center_of_mass: vec4<f32>,
+    linear_velocity: vec4<f32>,
+    angular_velocity: vec4<f32>,
+    // Column-major world-space inverse inertia tensor around the centre of mass.
+    inverse_inertia_x: vec4<f32>,
+    inverse_inertia_y: vec4<f32>,
+    inverse_inertia_z: vec4<f32>,
+}
+
 struct Params {
     // xyz = gravity, w = dt.
     gravity_dt: vec4<f32>,
     // x = cell size, y = inverse cell size.
     grid: vec4<f32>,
-    // x = particle count, y = table size, z = collider count, w = friction passes.
+    // x = particle count, y = table size, z = static collider count, w = body count.
     counts: vec4<u32>,
     // x = normal stiffness, y = friction, z = damping ratio, w = linear drag.
     material: vec4<f32>,
@@ -51,6 +63,8 @@ struct Params {
     sleep: vec4<f32>,
     // GPU path supports up to eight static plane/sphere/AABB/OBB colliders inline.
     colliders: array<Collider, 8>,
+    // Up to eight moving or dynamic plane/sphere/AABB/OBB contact bodies inline.
+    bodies: array<Body, 8>,
 }
 
 @group(0) @binding(0) var<storage, read_write> particles: array<Particle>;
@@ -88,6 +102,86 @@ fn simulation_dt() -> f32 {
 
 fn quiet_timer_slot(index: u32) -> u32 {
     return params.counts.y + params.counts.x + index;
+}
+
+// Per-body atomic words appended to the shared state buffer:
+// [normal linear xyz, normal angular xyz, friction linear xyz, friction angular xyz,
+// contact count, 3 unused]. Impulses use a fixed-point scale so integer atomic adds commute.
+const BODY_STATE_WORDS: u32 = 16u;
+const BODY_NORMAL_LINEAR: u32 = 0u;
+const BODY_FRICTION_LINEAR: u32 = 6u;
+const BODY_CONTACT_COUNT: u32 = 12u;
+const BODY_IMPULSE_SCALE: f32 = 16384.0;
+
+fn body_state_base(index: u32) -> u32 {
+    return params.counts.y + params.counts.x * 2u + index * BODY_STATE_WORDS;
+}
+
+fn fixed_impulse(slot: u32) -> f32 {
+    return f32(bitcast<i32>(atomicLoad(&state[slot]))) / BODY_IMPULSE_SCALE;
+}
+
+fn add_fixed_impulse(slot: u32, value: f32) {
+    let scaled = round(value * BODY_IMPULSE_SCALE);
+    atomicAdd(&state[slot], bitcast<u32>(i32(scaled)));
+}
+
+fn add_body_impulse(
+    body_index: u32,
+    normal_pass: bool,
+    linear: vec3<f32>,
+    angular: vec3<f32>,
+) {
+    var base = body_state_base(body_index);
+    base = base + select(BODY_FRICTION_LINEAR, BODY_NORMAL_LINEAR, normal_pass);
+    add_fixed_impulse(base + 0u, linear.x);
+    add_fixed_impulse(base + 1u, linear.y);
+    add_fixed_impulse(base + 2u, linear.z);
+    add_fixed_impulse(base + 3u, angular.x);
+    add_fixed_impulse(base + 4u, angular.y);
+    add_fixed_impulse(base + 5u, angular.z);
+}
+
+fn body_inverse_inertia_mul(body: Body, vector: vec3<f32>) -> vec3<f32> {
+    return body.inverse_inertia_x.xyz * vector.x
+        + body.inverse_inertia_y.xyz * vector.y
+        + body.inverse_inertia_z.xyz * vector.z;
+}
+
+fn body_inverse_effective_mass(body: Body, lever: vec3<f32>, direction: vec3<f32>) -> f32 {
+    let angular_axis = cross(lever, direction);
+    return body.center_of_mass.w
+        + dot(angular_axis, body_inverse_inertia_mul(body, angular_axis));
+}
+
+fn body_point_velocity(body: Body, point: vec3<f32>) -> vec3<f32> {
+    return body.linear_velocity.xyz
+        + cross(body.angular_velocity.xyz, point - body.center_of_mass.xyz);
+}
+
+// Velocity of the body's contact material after the normal reactions of this step have been
+// accumulated. Friction reactions are intentionally not included: they are accumulated in
+// their own slots and must not change a parallel pass while it is still running.
+fn body_post_normal_point_velocity(index: u32, body: Body, point: vec3<f32>) -> vec3<f32> {
+    let base = body_state_base(index);
+    let linear_impulse = vec3<f32>(
+        fixed_impulse(base + 0u),
+        fixed_impulse(base + 1u),
+        fixed_impulse(base + 2u),
+    );
+    let angular_impulse = vec3<f32>(
+        fixed_impulse(base + 3u),
+        fixed_impulse(base + 4u),
+        fixed_impulse(base + 5u),
+    );
+    let linear = body.linear_velocity.xyz + linear_impulse * body.center_of_mass.w;
+    let angular = body.angular_velocity.xyz
+        + body_inverse_inertia_mul(body, angular_impulse);
+    return linear + cross(angular, point - body.center_of_mass.xyz);
+}
+
+fn contact_point(particle: Particle, hit: ColliderHit) -> vec3<f32> {
+    return particle.position - hit.normal * (particle.radius - hit.penetration);
 }
 
 fn cell_coords(position: vec3<f32>) -> vec3<i32> {
@@ -250,6 +344,14 @@ fn clear_grid(@builtin(global_invocation_id) invocation: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
+fn clear_body_state(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    if (invocation.x >= params.counts.w * BODY_STATE_WORDS) {
+        return;
+    }
+    atomicStore(&state[body_state_base(0u) + invocation.x], 0u);
+}
+
+@compute @workgroup_size(64)
 fn build_grid(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let index = invocation.x;
     if (index >= params.counts.x) {
@@ -292,6 +394,24 @@ fn wake_sleepers(@builtin(global_invocation_id) invocation: vec3<u32>) {
                         wakes = true;
                     }
                     candidate = grid_entries[other].next;
+                }
+            }
+        }
+    }
+
+    if (!wakes) {
+        let particle = particles[index];
+        for (
+            var body_index: u32 = 0u;
+            body_index < params.counts.w;
+            body_index = body_index + 1u
+        ) {
+            let body = params.bodies[body_index];
+            let hit = collider_hit(particle, body.collider);
+            if (hit.penetration > 0.0) {
+                let surface_velocity = body_point_velocity(body, contact_point(particle, hit));
+                if (dot(surface_velocity, surface_velocity) > 1.0e-8) {
+                    wakes = true;
                 }
             }
         }
@@ -357,6 +477,39 @@ fn compute_forces(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 particle.velocity,
                 hit,
             );
+            contact_count = contact_count + 1u;
+        }
+    }
+
+    let body_count = params.counts.w;
+    for (
+        var body_index: u32 = 0u;
+        body_index < body_count;
+        body_index = body_index + 1u
+    ) {
+        let body = params.bodies[body_index];
+        let hit = collider_hit(particle, body.collider);
+        if (hit.penetration > 0.0) {
+            let point = contact_point(particle, hit);
+            let lever = point - body.center_of_mass.xyz;
+            let surface_velocity = body_point_velocity(body, point);
+            let normal_speed = dot(particle.velocity - surface_velocity, hit.normal);
+            let inverse_effective_mass =
+                1.0 / particle.mass + body_inverse_effective_mass(body, lever, hit.normal);
+            let reduced_mass = 1.0 / inverse_effective_mass;
+            let damping = 2.0 * params.material.z * sqrt(params.material.x * reduced_mass);
+            let normal_force = max(
+                0.0,
+                params.material.x * hit.penetration - damping * normal_speed,
+            );
+            force = force + hit.normal * normal_force;
+            let normal_impulse = normal_force * simulation_dt();
+            if (normal_impulse > 0.0) {
+                let linear_impulse = -hit.normal * normal_impulse;
+                let angular_impulse = cross(lever, linear_impulse);
+                add_body_impulse(body_index, true, linear_impulse, angular_impulse);
+            }
+            atomicAdd(&state[body_state_base(body_index) + BODY_CONTACT_COUNT], 1u);
             contact_count = contact_count + 1u;
         }
     }
@@ -461,6 +614,52 @@ fn friction_pass(@builtin(global_invocation_id) invocation: vec3<u32>) {
                 );
                 delta_velocity = delta_velocity
                     - tangential * (impulse / (tangential_speed * particle.mass));
+            }
+        }
+    }
+
+    let body_count = params.counts.w;
+    for (
+        var body_index: u32 = 0u;
+        body_index < body_count;
+        body_index = body_index + 1u
+    ) {
+        let body = params.bodies[body_index];
+        let hit = collider_hit(particle, body.collider);
+        if (hit.penetration > 0.0) {
+            let point = contact_point(particle, hit);
+            let lever = point - body.center_of_mass.xyz;
+            let previous_velocity = force_records[index].previous_velocity.xyz;
+            let initial_surface_velocity = body_point_velocity(body, point);
+            let normal_speed = dot(previous_velocity - initial_surface_velocity, hit.normal);
+            let inverse_effective_mass =
+                1.0 / particle.mass + body_inverse_effective_mass(body, lever, hit.normal);
+            let reduced_mass = 1.0 / inverse_effective_mass;
+            let damping = 2.0 * params.material.z * sqrt(params.material.x * reduced_mass);
+            let normal_force = max(
+                0.0,
+                params.material.x * hit.penetration - damping * normal_speed,
+            );
+            if (normal_force > 0.0) {
+                let surface_velocity = body_post_normal_point_velocity(body_index, body, point);
+                let relative_velocity = particle.velocity - surface_velocity;
+                let normal_velocity = dot(relative_velocity, hit.normal);
+                let tangential = relative_velocity - hit.normal * normal_velocity;
+                let tangential_speed = length(tangential);
+                if (tangential_speed > 1.0e-6) {
+                    let tangent = tangential / tangential_speed;
+                    let tangential_inverse_effective_mass =
+                        1.0 / particle.mass + body_inverse_effective_mass(body, lever, tangent);
+                    let magnitude = min(
+                        mu * normal_force * dt,
+                        tangential_speed / tangential_inverse_effective_mass,
+                    );
+                    let impulse = tangent * magnitude;
+                    // Friction acts on the particle opposite to its motion relative to the
+                    // body; the body receives the equal and opposite impulse at the contact.
+                    delta_velocity = delta_velocity - impulse / particle.mass;
+                    add_body_impulse(body_index, false, impulse, cross(lever, impulse));
+                }
             }
         }
     }

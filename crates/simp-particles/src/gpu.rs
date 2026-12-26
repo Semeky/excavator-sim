@@ -6,10 +6,12 @@
 //! bound directly as read-only storage by a vertex shader, so no per-frame CPU readback or
 //! instance upload is needed for rendering.
 
-use crate::collision::ParticleCollider;
+use crate::collision::{ParticleCollider, ParticleContactBody};
 use crate::material::ParticleMaterial;
 use crate::particle::Particle;
-use crate::solver::{DEFAULT_SLEEP_SPEED, DEFAULT_SLEEP_TIME, STANDARD_GRAVITY};
+use crate::solver::{
+    ParticleBodyImpulse, DEFAULT_SLEEP_SPEED, DEFAULT_SLEEP_TIME, STANDARD_GRAVITY,
+};
 use bytemuck::{Pod, Zeroable};
 use std::mem::size_of;
 use std::num::NonZeroU64;
@@ -20,6 +22,19 @@ const FRICTION_PASSES: u32 = 4;
 const FRICTION_RELAXATION: f32 = 0.5;
 /// Static colliders are passed inline in the uniform block on the GPU path.
 pub const MAX_GPU_COLLIDERS: usize = 8;
+/// Moving and dynamic contact bodies passed inline in the uniform block on the GPU path.
+pub const MAX_GPU_BODIES: usize = 8;
+/// Per-body atomic words in the shared state buffer. See `body_state_offset`.
+const BODY_STATE_WORDS: usize = 16;
+const BODY_NORMAL_LINEAR: usize = 0;
+const BODY_NORMAL_ANGULAR: usize = 3;
+const BODY_FRICTION_LINEAR: usize = 6;
+const BODY_FRICTION_ANGULAR: usize = 9;
+const BODY_CONTACT_COUNT: usize = 12;
+/// Fixed-point scale for atomically accumulated body impulses. This keeps the GPU
+/// accumulation deterministic (integer atomics commute) and avoids float CAS contention.
+/// Must match `BODY_IMPULSE_SCALE` in `dem.wgsl`.
+const BODY_IMPULSE_SCALE: f32 = 16_384.0;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -43,6 +58,20 @@ struct GpuCollider {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct GpuBody {
+    collider: GpuCollider,
+    // xyz = centre of mass, w = inverse mass (zero for static or kinematic bodies).
+    center_of_mass: [f32; 4],
+    linear_velocity: [f32; 4],
+    angular_velocity: [f32; 4],
+    // Column-major world-space inverse inertia tensor around the centre of mass.
+    inverse_inertia_x: [f32; 4],
+    inverse_inertia_y: [f32; 4],
+    inverse_inertia_z: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct GpuParams {
     gravity_dt: [f32; 4],
     grid: [f32; 4],
@@ -50,16 +79,20 @@ struct GpuParams {
     material: [f32; 4],
     sleep: [f32; 4],
     colliders: [GpuCollider; MAX_GPU_COLLIDERS],
+    bodies: [GpuBody; MAX_GPU_BODIES],
 }
 
 const _: () = {
     assert!(size_of::<GridEntry>() == 16);
     assert!(size_of::<GpuCollider>() == 64);
-    assert!(size_of::<GpuParams>() == 592);
+    assert!(size_of::<GpuBody>() == 160);
+    assert!(std::mem::offset_of!(GpuParams, bodies) == 592);
+    assert!(size_of::<GpuParams>() == 1_872);
 };
 
 struct GpuPipelines {
     clear_grid: wgpu::ComputePipeline,
+    clear_body_state: wgpu::ComputePipeline,
     build_grid: wgpu::ComputePipeline,
     wake_sleepers: wgpu::ComputePipeline,
     compute_forces: wgpu::ComputePipeline,
@@ -142,12 +175,7 @@ impl GpuParticleWorld {
                 crate::DEFAULT_STEP_SECONDS,
             ],
             grid: [cell_size, cell_size.recip(), 0.0, 0.0],
-            counts: [
-                particle_count_u32,
-                table_size_u32,
-                collider_count,
-                FRICTION_PASSES,
-            ],
+            counts: [particle_count_u32, table_size_u32, collider_count, 0],
             material: [
                 material.normal_stiffness,
                 material.friction,
@@ -167,6 +195,7 @@ impl GpuParticleWorld {
                 }
                 inline
             },
+            bodies: [GpuBody::zeroed(); MAX_GPU_BODIES],
         };
 
         let particle_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -188,8 +217,9 @@ impl GpuParticleWorld {
             particle_count * size_of::<GridEntry>(),
             wgpu::BufferUsages::STORAGE,
         );
-        // Heads + sleep flags + sleep timers share one atomic buffer.
-        let state_words = table_size + particle_count * 2;
+        // Heads + sleep flags + sleep timers + per-body impulse accumulators share one
+        // atomic buffer.
+        let state_words = table_size + particle_count * 2 + MAX_GPU_BODIES * BODY_STATE_WORDS;
         let state_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Particle atomic state buffer"),
             contents: bytemuck::cast_slice(&vec![0_u32; state_words]),
@@ -234,6 +264,7 @@ impl GpuParticleWorld {
         };
         let pipelines = GpuPipelines {
             clear_grid: make_pipeline("SIMP clear spatial hash", "clear_grid"),
+            clear_body_state: make_pipeline("SIMP clear body impulses", "clear_body_state"),
             build_grid: make_pipeline("SIMP build spatial hash", "build_grid"),
             wake_sleepers: make_pipeline("SIMP wake particles", "wake_sleepers"),
             compute_forces: make_pipeline("SIMP DEM normal forces", "compute_forces"),
@@ -324,6 +355,59 @@ impl GpuParticleWorld {
             .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&self.params));
     }
 
+    /// Number of moving or dynamic contact bodies used by the next step.
+    pub fn body_count(&self) -> usize {
+        self.params.counts[3] as usize
+    }
+
+    /// Replaces the moving or dynamic contact bodies without stepping the simulation.
+    ///
+    /// Call this every step when body poses or velocities change, then call [`Self::step`].
+    /// Bodies are uploaded inline with the other solver parameters, so the CPU does not wait
+    /// for the GPU. Up to [`MAX_GPU_BODIES`] bodies are supported; the CPU path is not limited.
+    pub fn set_bodies(&mut self, bodies: &[ParticleContactBody]) {
+        assert!(
+            bodies.len() <= MAX_GPU_BODIES,
+            "the GPU particle path supports at most {MAX_GPU_BODIES} contact bodies"
+        );
+        for body in bodies {
+            assert!(
+                body.center_of_mass
+                    .iter()
+                    .chain(body.linear_velocity.iter())
+                    .chain(body.angular_velocity.iter())
+                    .chain(body.inverse_inertia.iter().flatten())
+                    .all(|value| value.is_finite())
+                    && body.inverse_mass.is_finite()
+                    && body.inverse_mass >= 0.0,
+                "GPU contact body state must be finite with a non-negative inverse mass"
+            );
+        }
+        self.params.counts[3] =
+            u32::try_from(bodies.len()).expect("contact body count must fit in u32");
+        self.params.bodies = [GpuBody::zeroed(); MAX_GPU_BODIES];
+        for (destination, body) in self.params.bodies.iter_mut().zip(bodies) {
+            *destination = gpu_body(body);
+        }
+        self.queue
+            .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&self.params));
+    }
+
+    /// Removes all moving or dynamic contact bodies.
+    pub fn clear_bodies(&mut self) {
+        self.set_bodies(&[]);
+    }
+
+    /// Uploads `bodies` and enqueues all compute dispatches for one DEM step.
+    ///
+    /// Body reactions are accumulated on the GPU and are available through
+    /// [`Self::read_body_impulses`] after the step. Read them when the bodies belong to a
+    /// dynamic rigid-body world that must receive the equal-and-opposite impulses.
+    pub fn step_with_bodies(&mut self, bodies: &[ParticleContactBody], dt: f32) {
+        self.set_bodies(bodies);
+        self.step(dt);
+    }
+
     /// Enqueues all compute dispatches for one DEM step. The CPU never waits for the GPU.
     pub fn step(&mut self, dt: f32) {
         assert!(
@@ -336,6 +420,8 @@ impl GpuParticleWorld {
 
         let particle_groups = self.particle_count.div_ceil(WORKGROUP_SIZE as usize) as u32;
         let table_groups = self.table_size.div_ceil(WORKGROUP_SIZE as usize) as u32;
+        let body_state_groups =
+            (MAX_GPU_BODIES * BODY_STATE_WORDS).div_ceil(WORKGROUP_SIZE as usize) as u32;
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -350,6 +436,8 @@ impl GpuParticleWorld {
 
             pass.set_pipeline(&self.pipelines.clear_grid);
             pass.dispatch_workgroups(table_groups, 1, 1);
+            pass.set_pipeline(&self.pipelines.clear_body_state);
+            pass.dispatch_workgroups(body_state_groups, 1, 1);
             pass.set_pipeline(&self.pipelines.build_grid);
             pass.dispatch_workgroups(particle_groups, 1, 1);
             pass.set_pipeline(&self.pipelines.wake_sleepers);
@@ -402,6 +490,47 @@ impl GpuParticleWorld {
             .into_iter()
             .filter(|flag| *flag != 0)
             .count()
+    }
+
+    /// Copies the last step's equal-and-opposite impulses for the uploaded contact bodies.
+    ///
+    /// The slice is aligned with the `bodies` argument passed to the last
+    /// [`Self::step_with_bodies`] or [`Self::set_bodies`]. Reading waits for the GPU copy to
+    /// finish, so the interactive render loop does not call it; it is intended for a rigid
+    /// body world that needs the reaction and for tests and benchmarks.
+    pub fn read_body_impulses(&mut self) -> Vec<ParticleBodyImpulse> {
+        let count = self.body_count();
+        if count == 0 {
+            return Vec::new();
+        }
+        let first_word = self.table_size + self.particle_count * 2;
+        let words: Vec<u32> = read_buffer_range(
+            &self.device,
+            &self.queue,
+            &self.state_buffer,
+            first_word * size_of::<u32>(),
+            count * BODY_STATE_WORDS * size_of::<u32>(),
+        );
+        words
+            .chunks_exact(BODY_STATE_WORDS)
+            .map(|words| {
+                let linear_axis = |axis: usize| {
+                    (words[BODY_NORMAL_LINEAR + axis] as i32
+                        + words[BODY_FRICTION_LINEAR + axis] as i32) as f32
+                        / BODY_IMPULSE_SCALE
+                };
+                let angular_axis = |axis: usize| {
+                    (words[BODY_NORMAL_ANGULAR + axis] as i32
+                        + words[BODY_FRICTION_ANGULAR + axis] as i32) as f32
+                        / BODY_IMPULSE_SCALE
+                };
+                ParticleBodyImpulse {
+                    linear: [linear_axis(0), linear_axis(1), linear_axis(2)],
+                    angular: [angular_axis(0), angular_axis(1), angular_axis(2)],
+                    contact_count: words[BODY_CONTACT_COUNT],
+                }
+            })
+            .collect()
     }
 
     /// Number of awake particles that had at least one contact on the last step.
@@ -469,6 +598,49 @@ fn gpu_collider(collider: &ParticleCollider) -> GpuCollider {
     }
 }
 
+fn gpu_body(body: &ParticleContactBody) -> GpuBody {
+    GpuBody {
+        collider: gpu_collider(&body.collider),
+        center_of_mass: [
+            body.center_of_mass[0],
+            body.center_of_mass[1],
+            body.center_of_mass[2],
+            body.inverse_mass,
+        ],
+        linear_velocity: [
+            body.linear_velocity[0],
+            body.linear_velocity[1],
+            body.linear_velocity[2],
+            0.0,
+        ],
+        angular_velocity: [
+            body.angular_velocity[0],
+            body.angular_velocity[1],
+            body.angular_velocity[2],
+            0.0,
+        ],
+        // The CPU matrix is column-major: matrix[column][row].
+        inverse_inertia_x: [
+            body.inverse_inertia[0][0],
+            body.inverse_inertia[0][1],
+            body.inverse_inertia[0][2],
+            0.0,
+        ],
+        inverse_inertia_y: [
+            body.inverse_inertia[1][0],
+            body.inverse_inertia[1][1],
+            body.inverse_inertia[1][2],
+            0.0,
+        ],
+        inverse_inertia_z: [
+            body.inverse_inertia[2][0],
+            body.inverse_inertia[2][1],
+            body.inverse_inertia[2][2],
+            0.0,
+        ],
+    }
+}
+
 fn zero_buffer(
     device: &wgpu::Device,
     label: &str,
@@ -515,6 +687,16 @@ fn read_buffer<T: Pod>(
     source: &wgpu::Buffer,
     byte_count: usize,
 ) -> Vec<T> {
+    read_buffer_range(device, queue, source, 0, byte_count)
+}
+
+fn read_buffer_range<T: Pod>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: &wgpu::Buffer,
+    source_offset: usize,
+    byte_count: usize,
+) -> Vec<T> {
     let staging = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Particle readback staging buffer"),
         size: byte_count.max(4) as u64,
@@ -524,7 +706,7 @@ fn read_buffer<T: Pod>(
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("Particle readback copy"),
     });
-    encoder.copy_buffer_to_buffer(source, 0, &staging, 0, byte_count as u64);
+    encoder.copy_buffer_to_buffer(source, source_offset as u64, &staging, 0, byte_count as u64);
     queue.submit(Some(encoder.finish()));
 
     let slice = staging.slice(..);
@@ -570,6 +752,16 @@ mod tests {
             trace: wgpu::Trace::Off,
         }))
         .ok()
+    }
+
+    fn apply_test_body_impulse(body: &mut ParticleContactBody, impulse: ParticleBodyImpulse) {
+        for axis in 0..3 {
+            body.linear_velocity[axis] += impulse.linear[axis] * body.inverse_mass;
+        }
+        let angular = crate::math::matrix_vec(body.inverse_inertia, impulse.angular);
+        for axis in 0..3 {
+            body.angular_velocity[axis] += angular[axis];
+        }
     }
 
     #[test]
@@ -677,6 +869,220 @@ mod tests {
     }
 
     #[test]
+    fn gpu_moving_kinematic_body_matches_the_cpu_reference() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU moving-body test");
+            return;
+        };
+        let material = ParticleMaterial {
+            friction: 0.0,
+            linear_drag: 0.0,
+            ..ParticleMaterial::default()
+        };
+        let initial = vec![Particle::new([0.36, 0.0, 0.0], [0.0; 3], 0.05, 1.0)];
+        let mut cpu = ParticleWorld::new(initial.clone(), material, Vec::new());
+        cpu.solver_mut().set_gravity([0.0; 3]);
+        let mut gpu = GpuParticleWorld::new(&device, &queue, &initial, &material, &[]);
+        gpu.set_gravity([0.0; 3]);
+        let dt = DEFAULT_STEP_SECONDS;
+        for step in 1..=24 {
+            // The game script advances the kinematic pose; the solver only sees the supplied
+            // pose and material velocity.
+            let collider = ParticleCollider::obb(
+                [2.0 * step as f32 * dt, 0.0, 0.0],
+                [0.3; 3],
+                [0.0, 0.0, 0.0, 1.0],
+            );
+            let body = ParticleContactBody::kinematic(collider, [2.0, 0.0, 0.0], [0.0; 3]);
+            cpu.step_with_bodies(&[body], dt);
+            gpu.step_with_bodies(&[body], dt);
+        }
+
+        let cpu_particle = cpu.particles()[0];
+        let gpu_particles = gpu.read_particles();
+        let gpu_particle = gpu_particles[0];
+        for axis in 0..3 {
+            assert!(
+                (cpu_particle.position[axis] - gpu_particle.position[axis]).abs() < 2.0e-3,
+                "position mismatch on axis {axis}: CPU {:?}, GPU {:?}",
+                cpu_particle.position,
+                gpu_particle.position
+            );
+            assert!(
+                (cpu_particle.velocity[axis] - gpu_particle.velocity[axis]).abs() < 2.0e-2,
+                "velocity mismatch on axis {axis}: CPU {:?}, GPU {:?}",
+                cpu_particle.velocity,
+                gpu_particle.velocity
+            );
+        }
+        assert!(gpu_particle.velocity[0] > 0.1);
+        assert!(gpu_particle.position[0] > 0.36);
+        // The kinematic body has infinite mass, so its reported impulse on this final
+        // contact-free step is zero.
+        assert_eq!(
+            gpu.read_body_impulses(),
+            vec![ParticleBodyImpulse::default()]
+        );
+    }
+
+    #[test]
+    fn gpu_dynamic_body_impulses_match_the_cpu_reference() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU dynamic-body test");
+            return;
+        };
+        let material = ParticleMaterial {
+            friction: 0.0,
+            linear_drag: 0.0,
+            ..ParticleMaterial::default()
+        };
+        let collider = ParticleCollider::obb([0.0; 3], [0.2; 3], [0.0, 0.0, 0.0, 1.0]);
+        let inverse_inertia = [[18.75, 0.0, 0.0], [0.0, 18.75, 0.0], [0.0, 0.0, 18.75]];
+        let initial_body = ParticleContactBody::dynamic(
+            collider,
+            [0.0; 3],
+            [0.0; 3],
+            [0.0; 3],
+            0.5,
+            inverse_inertia,
+        );
+        let initial_particle = Particle::new([-0.27, 0.0, 0.0], [1.5, 0.0, 0.0], 0.05, 1.0);
+        let mut cpu_world = ParticleWorld::new(vec![initial_particle], material, Vec::new());
+        cpu_world.solver_mut().set_gravity([0.0; 3]);
+        let mut gpu_world =
+            GpuParticleWorld::new(&device, &queue, &[initial_particle], &material, &[]);
+        gpu_world.set_gravity([0.0; 3]);
+        let mut cpu_body = initial_body;
+        let mut gpu_body = initial_body;
+        let dt = DEFAULT_STEP_SECONDS;
+
+        for _ in 0..30 {
+            cpu_world.step_with_bodies(&[cpu_body], dt);
+            let cpu_impulse = cpu_world.solver().body_impulses()[0];
+            apply_test_body_impulse(&mut cpu_body, cpu_impulse);
+
+            gpu_world.step_with_bodies(&[gpu_body], dt);
+            let gpu_impulse = gpu_world.read_body_impulses()[0];
+            for axis in 0..3 {
+                assert!(
+                    (cpu_impulse.linear[axis] - gpu_impulse.linear[axis]).abs() < 2.0e-3,
+                    "body impulse mismatch on axis {axis}: CPU {cpu_impulse:?}, GPU {gpu_impulse:?}"
+                );
+                assert!(
+                    (cpu_impulse.angular[axis] - gpu_impulse.angular[axis]).abs() < 2.0e-3,
+                    "body angular impulse mismatch on axis {axis}: CPU {cpu_impulse:?}, GPU {gpu_impulse:?}"
+                );
+            }
+            assert_eq!(cpu_impulse.contact_count, gpu_impulse.contact_count);
+            apply_test_body_impulse(&mut gpu_body, gpu_impulse);
+        }
+
+        let cpu_particle = cpu_world.particles()[0];
+        let gpu_particles = gpu_world.read_particles();
+        let gpu_particle = gpu_particles[0];
+        for axis in 0..3 {
+            assert!(
+                (cpu_particle.position[axis] - gpu_particle.position[axis]).abs() < 2.0e-3,
+                "particle position mismatch on axis {axis}: CPU {:?}, GPU {:?}",
+                cpu_particle.position,
+                gpu_particle.position
+            );
+            assert!(
+                (cpu_particle.velocity[axis] - gpu_particle.velocity[axis]).abs() < 2.0e-2,
+                "particle velocity mismatch on axis {axis}: CPU {:?}, GPU {:?}",
+                cpu_particle.velocity,
+                gpu_particle.velocity
+            );
+            assert!(
+                (cpu_body.linear_velocity[axis] - gpu_body.linear_velocity[axis]).abs() < 2.0e-2,
+                "body velocity mismatch on axis {axis}: CPU {:?}, GPU {:?}",
+                cpu_body.linear_velocity,
+                gpu_body.linear_velocity
+            );
+        }
+        assert!(gpu_body.linear_velocity[0] > 0.05);
+        assert!(gpu_particle.velocity[0] < 1.49);
+        let momentum_after =
+            gpu_particle.mass * gpu_particle.velocity[0] + 2.0 * gpu_body.linear_velocity[0];
+        assert!(
+            (momentum_after - 1.5).abs() < 1.0e-3,
+            "x momentum changed from 1.5 to {momentum_after}"
+        );
+    }
+
+    #[test]
+    fn gpu_body_friction_spins_a_dynamic_box() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU body-friction test");
+            return;
+        };
+        let material = ParticleMaterial {
+            linear_drag: 0.0,
+            ..ParticleMaterial::default()
+        };
+        let collider = ParticleCollider::obb([0.0; 3], [0.5, 0.1, 0.5], [0.0, 0.0, 0.0, 1.0]);
+        let mut body = ParticleContactBody::dynamic(
+            collider,
+            [0.0; 3],
+            [0.0; 3],
+            [0.0; 3],
+            0.1,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        );
+        let initial = vec![Particle::new([0.0, 0.14, 0.0], [1.0, 0.0, 0.0], 0.05, 1.0)];
+        let mut gpu = GpuParticleWorld::new(&device, &queue, &initial, &material, &[]);
+        gpu.set_gravity([0.0; 3]);
+        let dt = DEFAULT_STEP_SECONDS;
+
+        for _ in 0..6 {
+            gpu.step_with_bodies(&[body], dt);
+            let impulse = gpu.read_body_impulses()[0];
+            apply_test_body_impulse(&mut body, impulse);
+        }
+
+        let particle = gpu.read_particles()[0];
+        assert!(particle.velocity[0] < 1.0);
+        assert!(body.linear_velocity[0] > 0.0);
+        assert!(
+            body.angular_velocity[2] < 0.0,
+            "friction on the top face should spin the body about -Z: {:?}",
+            body.angular_velocity
+        );
+    }
+
+    #[test]
+    fn gpu_moving_body_wakes_a_sleeping_particle() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping GPU wake test");
+            return;
+        };
+        let material = ParticleMaterial::default();
+        let initial = vec![Particle::from_material([0.0, 0.05, 0.0], 0.05, &material)];
+        let mut gpu =
+            GpuParticleWorld::new(&device, &queue, &initial, &material, &[crate::ground(0.0)]);
+        let settle_steps = (1.0 / DEFAULT_STEP_SECONDS).round() as u32;
+        for _ in 0..settle_steps {
+            gpu.step(DEFAULT_STEP_SECONDS);
+        }
+        assert_eq!(
+            gpu.sleeping_count(),
+            1,
+            "the single particle did not settle"
+        );
+
+        let collider = ParticleCollider::obb([0.0, 0.05, 0.0], [0.1; 3], [0.0, 0.0, 0.0, 1.0]);
+        let pusher = ParticleContactBody::kinematic(collider, [1.0, 0.0, 0.0], [0.0; 3]);
+        gpu.step_with_bodies(&[pusher], DEFAULT_STEP_SECONDS);
+
+        assert_eq!(
+            gpu.sleeping_count(),
+            0,
+            "the moving body did not wake the particle"
+        );
+        assert!(gpu.read_particles()[0].speed() > 0.0);
+    }
+
+    #[test]
     #[ignore = "large GPU regression; run with --release --features gpu -- --ignored"]
     fn gpu_large_open_floor_pile_sleeps() {
         let Some((device, queue)) = test_device() else {
@@ -684,7 +1090,7 @@ mod tests {
             return;
         };
         let material = ParticleMaterial::default();
-        let initial = pour_pile(3_072, 0.065, &material, 0.0);
+        let initial = pour_pile(12_288, 0.065, &material, 0.0);
         let mut gpu =
             GpuParticleWorld::new(&device, &queue, &initial, &material, &[crate::ground(0.0)]);
         let steps = (6.0 / DEFAULT_STEP_SECONDS).round() as u32;
@@ -692,9 +1098,10 @@ mod tests {
             gpu.step(DEFAULT_STEP_SECONDS);
         }
         let states = gpu.read_particles();
-        assert_eq!(gpu.sleeping_count(), 3_072);
+        assert_eq!(gpu.sleeping_count(), 12_288);
         assert!(states.iter().all(|particle| particle.speed() == 0.0));
-        assert!(states.iter().all(|particle| particle.position[1] > 0.05));
+        // A soft sphere of radius 0.065 rests slightly below its nominal centre height.
+        assert!(states.iter().all(|particle| particle.position[1] > 0.04));
         let max_y = states
             .iter()
             .map(|particle| particle.position[1])

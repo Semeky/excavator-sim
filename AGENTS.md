@@ -15,18 +15,21 @@
   `simp-particles` не зависит от `wgpu`; feature `gpu` добавляет `wgpu` и compute-путь.
 - Включённые бэкенды `wgpu`: DX12, Metal, Vulkan, GLES и WGSL. `wgpu` подключён
   с `default-features = false`; при изменении списка платформ проверь `Cargo.toml`.
-- Текущий срез: собственный рендерер, DEM-частицы (CPU и GPU compute), CPU-ядро
+- Текущий срез: собственный рендерер, DEM-частицы (CPU и GPU compute), PBR-визуализация
+  грунта (четыре материала, GPU-отсечение и LOD, карта теней, пыль), CPU-ядро
   твёрдых тел, двусторонняя связь частиц с телами, кинематические боксы, фиксированные
-  шаги и FPS-оверлей. Сценария с кинематическими стенками в окне нет: связь и
-  кинематические OBB проверяются тестами и доступны через CPU API. Экспериментальная
+  шаги и FPS-оверлей. Сценария с кинематическими стенками в окне нет: связь,
+  кинематические OBB и подвижные/динамические контактные тела проверяются тестами и
+  доступны через CPU и GPU API. Экспериментальная
   сцена с ковшом удалена, клавиша **4** не назначена. ECS, ассет-пайплайна,
   внешней физической библиотеки, UI-фреймворка, звука и сети здесь намеренно нет.
-- 76 обычных тестов и 2 больших `#[ignore]`-теста (3072 частицы, CPU и GPU).
+- 88 обычных тестов и 2 больших `#[ignore]`-теста (CPU 3072 частицы, GPU 12 288 частиц).
   GPU-тесты создают headless-адаптер, если он есть, и пропускаются без него;
   `cargo test -p simp-particles` без `--features gpu` компилирует только CPU-ядро.
 - Визуально проверено на Windows 11 с release-сборкой на Vulkan (GTX 1070): GPU-куча
-  по умолчанию, CPU-куча и режим твёрдых тел. Linux и macOS не запускались; не заявляй
-  об их проверке без фактического запуска.
+  по умолчанию (материалы, LOD, тени и пыль), CPU-куча, режим твёрдых тел, переключение
+  режимов, resize и Esc. Linux и macOS не проверялись; не заявляй об их проверке без
+  фактического запуска.
 - CI не настроен: все проверки запускай локально.
 
 ## Команды
@@ -37,11 +40,11 @@
 cargo run --release --locked                                            # приложение, по умолчанию GPU-куча
 cargo fmt --all -- --check                                              # форматирование
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked                          # 76 обычных тестов
+cargo test --workspace --all-features --locked                          # 88 обычных тестов
 cargo test --release -p simp-particles --all-features --locked -- --ignored
 cargo build --release --locked                                          # release-сборка
 cargo run --release -p simp-particles --example pile_bench -- 3072 10   # CPU DEM
-cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072 12
+cargo run --release -p simp-particles --features gpu --example gpu_bench -- 12288 12
 ```
 
 - Для автоисправления форматирования: `cargo fmt --all`.
@@ -64,10 +67,12 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072
 | `src/main.rs` | Точка входа: `EventLoop`, `ControlFlow::Poll`, `run_app`, проброс `AppError` в `main`; подключает интеграционный модуль `coupling`. |
 | `src/app.rs` | `SimpApp` и `ApplicationHandler`: окно, клавиши **1/2/3** (кубы / CPU-частицы / GPU-частицы; **4** не назначена), Esc, resize/DPI, окклюзия, два `FixedTimestep`, FPS, `SurfaceError`. Режим по умолчанию — GPU-частицы. Переключение на частицы создаёт сцену заново. |
 | `src/particles.rs` | `ParticleDemo`: выбор CPU/GPU backend, `pour_pile`, статичная земля-`RenderBox`, `ParticleRenderSource` для рендера. GPU-мир лежит в `Box`, чтобы не раздувать enum. |
-| `src/coupling.rs` | Внутрикрейтовый `CoupledWorld`: строит `ParticleContactBody` из rigid-тел, шагает DEM, применяет `ParticleBodyImpulse` к динамическим телам и затем шагает `physics::World`; интерактивные окна его не вызывают. |
-| `src/sphere.rs` | Процедурная сфера 20×10: `CubeVertex`-совместимые позиции/нормали, индексы u16, тесты радиуса, нормалей и обхода. |
+| `src/coupling.rs` | Внутрикрейтовые `CoupledWorld` (CPU DEM) и `CoupledGpuWorld` (GPU DEM): строят `ParticleContactBody` из rigid-тел, шагают DEM, применяют `ParticleBodyImpulse` к динамическим телам и затем шагают `physics::World`; интерактивные окна их не вызывают. |
+| `src/sphere.rs` | `sphere_geometry_with`: UV-сфера с настраиваемой тессиляцией для трёх LOD; `rock_geometry`: гранёная икосфера с плоскими нормалями и общей радиальной функцией для трёх LOD. Старые `sphere_geometry` и константы 20×10 оставлены под `cfg(test)`. |
 | `src/scene.rs` | Демо-сцена: `World`, три куба, плоскость, цвета, `Scene::render_boxes()`. Здесь меняют стартовые позы и визуальную палитру. |
-| `src/renderer.rs` | `wgpu`: surface, adapter/device, три пайплайна (боксы, сферы-частицы, HUD). API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов и `render_particles(source, boxes, …)` для частиц. CPU-частицы загружаются в собственный storage-буфер; GPU-буфер только читается vertex-шейдером. |
+| `src/renderer.rs` | `wgpu`: surface, adapter/device, depth-текстура и её копия для мягкой пыли, пайплайны кубов и HUD. API: `Renderer::new`, `resize`, `render(&Scene, …)` для кубов, `render_particles(source, boxes, …)` и `reset_particle_effects()`. Вся визуализация частиц делегирована `ParticleGpuRenderer`; здесь общие `InstanceRaw`/vertex-атрибуты и `box_instances`. |
+| `src/particle_renderer.rs` | `ParticleGpuRenderer`: PBR-пайплайн и shadow pass, шесть LOD-бакетов с indirect-отсечением, палитра/`ParticleAppearance`, renderer-owned storage для CPU-частиц, кольцевой буфер пыли и предыдущих скоростей. Держит `ParticleFrameUniform` (592 байта), `DustParticleGpu` (64) и статические проверки ABI/indirect-размера. |
+| `src/particle_visuals.rs` | Чистые данные внешности: `MATERIAL_DEFINITIONS` (sand/soil/gravel/stone), `ParticleAppearance`, детерминированные `appearance_for_particle` и `material_for_particle`, `DEFAULT_PARTICLE_LOD`, перевод палитры из sRGB в линейный `ParticleMaterialGpu`. Не импортирует физику, `wgpu` или renderer. |
 | `src/cube.rs` | Процедурный куб: `CubeVertex`, 24 вершины, 36 индексов, плоские нормали, тесты ориентации. |
 | `src/math.rs` | `Vec3`, `Quat`, column-major `Mat4`; `look_at_rh`, `perspective_rh`, `from_trs`, `normal_matrix`. Внешней math-библиотеки нет. |
 | `src/hud.rs` | `FpsCounter`, `format_fps`, `UiVertex`, `build_fps_vertices`, растровые глифы 5×7 и тесты HUD. |
@@ -78,7 +83,11 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072
 | `src/physics/solver.rs` | Последовательные импульсы, трение Кулона, `ContactImpulse` и warm start. |
 | `src/physics/timestep.rs` | `FixedTimestep`: аккумулятор, лимиты, тесты частоты. |
 | `src/shaders/cube.wgsl` | `Scene`, инстансированные `VertexInput`, `vs_main`, `fs_main`; `include_str!` в `renderer.rs`; WGSL не встраивать в Rust-строки. |
-| `src/shaders/particle.wgsl` | Инстансированные сферы: `@group(0)` сцена, `@group(1)` read-only `array<Particle>` из GPU-буфера или загруженного CPU-снимка. Атрибуты вершины — только позиция/нормаль, `instance_index` выбирает частицу. |
+| `src/shaders/particle.wgsl` | Инстансированные PBR-частицы: `vs_main`/`fs_main`/`vs_shadow`. `@group(0)` `ParticleFrame`, `@group(1)` read-only `array<Particle>` + `array<Appearance>`, `@group(2)` depth-текстура тени и comparison sampler. Геометрия приходит из mesh + `u32`-индекса частицы, форму/поворот/размер задаёт appearance, свет — GGX + shadow PCF. |
+| `src/shaders/particle_cull.wgsl` | Compute-отсечение и LOD: читает префикс `ParticleFrame` (256 байт) и `Particle`/`Appearance`, пишет компактные индексы в `bucket_instances` и атомарно увеличивает `instance_count` в шести `DrawIndirect` (20 байт, как `wgpu::util::DrawIndexedIndirectArgs`). |
+| `src/shaders/particle_ground.wgsl` | Инстансированная земля сцены частиц: тот же формат вершин/инстансов, что у кубов, `ParticleFrame`, shadow map + comparison sampler; принимает тени частиц, низкочастотная вариация альбедо. `cube.wgsl` не трогает. |
+| `src/shaders/dust.wgsl` | Compute-эмиссия (`emit_dust`) и интеграция (`integrate_dust`) пыли. Читает `Particle`, предыдущие скорости и `DustState`; пишет read-write `DustParticle[2048]`. Хеш выбора материала обязан совпадать с `particle_visuals::material_for_particle`. |
+| `src/shaders/dust_render.wgsl` | Отдельный WGSL-модуль billboard-пыли: read-only `DustParticle`, камерные оси из `ParticleFrame`, alpha blending и мягкое пересечение по копии scene depth. Отделён от `dust.wgsl`, потому что vertex-stage не может биндить read-write storage. |
 | `src/shaders/ui.wgsl` | Проход экранных вершин HUD в NDC; цвета уже линейные. |
 | `crates/simp-particles/src/particle.rs` | `Particle` 32 байта: position vec3 @0, radius @12, velocity vec3 @16, mass @28; `Pod/Zeroable`. |
 | `crates/simp-particles/src/material.rs` | `ParticleMaterial` сухого грунта: density 1600, stiffness 36 000, friction 0.25, restitution 0.12, drag 0.02. `mass_for_radius`, `damping_ratio`. |
@@ -86,25 +95,32 @@ cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072
 | `crates/simp-particles/src/collision.rs` | `ParticleCollider::{Plane,Sphere,Aabb,Obb}`, `ObbCollider`, `ParticleContactBody`, `SurfaceContact` с точкой контакта, `ground`, `tray_colliders`; нормаль контакта наружу к частице. `ParticleContactBody::point_velocity` и `inverse_effective_mass` учитывают линейную и угловую скорость/инерцию. |
 | `crates/simp-particles/src/solver.rs` | CPU `DemSolver`: нормальная пружина+демпфер, последовательные импульсы Кулона, контакты с телами, сон, гравитация. `step_with_bodies` возвращает `ParticleBodyImpulse`; `step` — прежняя обёртка без тел. Константы шага и сна. |
 | `crates/simp-particles/src/world.rs` | CPU `ParticleWorld`, `step_with_bodies`, диагностика, O(n²) `max_penetration` только для тестов/бенчмарка (не вызывай каждый кадр). |
-| `crates/simp-particles/src/gpu.rs` | `GpuParticleWorld`: 4 storage-буфера, 8 compute-пайплайнов, 4 Jacobi-прохода трения, readback-методы для тестов/бенчмарка. |
-| `crates/simp-particles/src/gpu/dem.wgsl` | Все compute entry points DEM. ABI `GpuParams` 592 байта, `GridEntry` 16, `Collider` 64, `ForceRecord` 32. `Collider.kind = 3` — статический OBB с кватернионом в `frame`. |
+| `crates/simp-particles/src/gpu.rs` | `GpuParticleWorld`: 4 storage-буфера, 9 compute-пайплайнов, 4 Jacobi-прохода трения, до 8 подвижных/динамических тел, `read_body_impulses` и остальные readback-методы. |
+| `crates/simp-particles/src/gpu/dem.wgsl` | Все compute entry points DEM. ABI `GpuParams` 1872 байта (592 + 8 `Body` по 160), `GridEntry` 16, `Collider` 64, `Body` 160, `ForceRecord` 32. `Collider.kind = 3` — OBB с кватернионом в `frame`. |
 | `crates/simp-particles/examples/pile_bench.rs` | Headless CPU-бенчмарк и метрики кучи (по умолчанию 3072 частицы, 10 с, открытый пол). |
-| `crates/simp-particles/examples/gpu_bench.rs` | Headless GPU-бенчмарк (3072 частицы, 12 с), проверяет конечность состояний; требует feature `gpu`. |
+| `crates/simp-particles/examples/gpu_bench.rs` | Headless GPU-бенчмарк (по умолчанию 12 288 частиц, 12 с), проверяет конечность состояний; требует feature `gpu`. |
 | `README.md` | Пользовательская документация: запуск, физика, рендер, параметры, ручные проверки. Обновляй при изменении поведения. |
-| `docs/preview.png` | Реальный кадр 1280×720: GPU-куча из 3072 частиц после оседания. |
-| `docs/falling.png` | Реальный кадр 1280×720: облако из 3072 частиц перед падением. |
+| `docs/preview.png` | Реальный кадр 1280×720: GPU-куча из 12 288 частиц после оседания. |
+| `docs/falling.png` | Реальный кадр 1280×720: облако из 12 288 частиц перед падением. |
+| `docs/dust.png` | Реальный кадр 1280×720: удар, пыль, тени и FPS во время столкновения. |
 
 Направление зависимостей: `main -> app`; `app -> {particles, scene, renderer, hud, physics(timestep)}`;
 `particles -> {simp-particles, scene::RenderBox, renderer-wgpu-types}`;
 `coupling -> {simp-particles, physics, math}`;
-`renderer -> {scene, cube, sphere, hud, math, particles::ParticleRenderSource}`;
+`renderer -> {scene, cube, hud, math, particles::ParticleRenderSource, particle_renderer}`;
+`particle_renderer -> {particle_visuals, particles::ParticleRenderSource, scene::RenderBox, cube, sphere, math, simp_particles::Particle, renderer-shared-instance-types}`;
+`particle_visuals -> bytemuck` и ничего из физики, `wgpu` или рендерера;
 `scene -> {physics, math}`; `physics -> math`. `simp-particles` без feature `gpu` знает
 только `std` и `bytemuck`; `gpu` включает optional-зависимость `wgpu`. `pollster` — только
 dev-dependency для GPU-примеров и тестов. `app` выбирает backend и шагает его, `renderer`
-не шагает физику и не читает GPU-данные на CPU. `simp-particles` по-прежнему не знает
+не шагает физику и не читает GPU-данные на CPU; после пересоздания `ParticleDemo` он вызывает
+`reset_particle_effects()`. `ParticleGpuRenderer` читает буфер частиц только как storage и не
+изменяет ни позиции, ни скорости. `simp-particles` по-прежнему не знает
 о `physics`: интеграционный слой живёт в корневом `coupling.rs` (не встроен в окна) и передаёт
-тела как `ParticleContactBody`/`ParticleBodyImpulse`. GPU-путь не поддерживает движущиеся и
-динамические тела; полная связь и кинематика — CPU-путь.
+тела как `ParticleContactBody`/`ParticleBodyImpulse`. GPU-путь тоже принимает движущиеся и
+динамические тела (до `MAX_GPU_BODIES = 8`), отдаёт их импульсы через
+`GpuParticleWorld::read_body_impulses`; `CoupledGpuWorld` применяет их к rigid-миру.
+CPU-путь остаётся эталоном и не ограничен числом тел.
 
 ## Инварианты и частые ошибки
 
@@ -112,13 +128,15 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
    `concat!("SIMP Engine v", env!("CARGO_PKG_VERSION"))`. Формат — название движка и
    версия, сейчас `SIMP Engine v0.1.0`. Для новой версии меняй `version` в
    `Cargo.toml`; не дублируй версию строкой в коде.
-2. **Цвет и sRGB.** Фон `#202020`, albedo кубов, плоскости и палитра частиц заданы как
-   sRGB-байты и переводятся в линейное пространство в `renderer.rs`. Surface обязан быть
+2. **Цвет и sRGB.** Фон `#202020`, albedo кубов, плоскости и палитра материалов частиц заданы как
+   sRGB-байты; кубы/плоскость переводятся в линейное пространство в `renderer.rs`, палитра
+   частиц — в `particle_visuals::particle_materials_gpu()`. Surface обязан быть
    sRGB (`Bgra8UnormSrgb` или `Rgba8UnormSrgb`), шейдеры возвращают линейный цвет. Не
    добавляй ручную gamma-коррекцию в WGSL и не подменяй surface на не-sRGB формат без
    пересмотра всего цветового конвейера. Ожидаемый фон в кадре — ровно `#202020`; нижний
-   куб сохраняет светло-серый `#C0C0C0`. Палитра частиц в `particle.wgsl` уже линейная
-   (три коричневых оттенка грунта), альфа не используется. Цвета HUD передаются в
+   куб сохраняет светло-серый `#C0C0C0`. `ParticleMaterialGpu` в uniform-блоке уже линейный;
+   четыре пресета (песок, земля, гравий, камень) имеют по два линейных цвета. Частицы
+   непрозрачны; альфа используется только blending-ом пыли. Цвета HUD передаются в
    HUD-вершины уже линейными.
 3. **Математика.** Матрицы хранятся по столбцам и передаются в WGSL без транспонирования.
    `Mat4 * Mat4` означает «правая матрица применяется первой»; кватернион `a * b` так же
@@ -126,13 +144,22 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
    `perspective_rh` рассчитана на глубину `wgpu` `0..1`, а не OpenGL `-1..1`. Угловая
    скорость и импульсы задаются в мировых осях; ориентация интегрируется слева
    (`delta * orientation`) с нормализацией. Внешнюю math-библиотеку не добавляй.
-4. **ABI GPU-структур.** Держи в синхроне Rust и WGSL и статические `assert!` в `renderer.rs`:
+4. **ABI GPU-структур.** Держи в синхроне Rust и WGSL и статические `assert!` в `renderer.rs`
+   и `particle_renderer.rs`:
    - `SceneUniform` / `Scene` — 96 байт: `view_proj = 0`, `light_direction = 64`, `light_color = 80`;
    - `InstanceRaw` — 144 байта: `model = 0` (4 столбца), `normal_matrix = 64` (4 столбца), `albedo = 128`;
    - `CubeVertex` — 24 байта, атрибуты вершин 0–1, stride 24;
    - `UiVertex` — 24 байта: позиция `vec2` (offset 0), цвет `vec4` (offset 8), stride 24.
    - `simp_particles::Particle` — 32 байта: `position` vec3 @0, `radius` @12, `velocity`
      vec3 @16, `mass` @28; это же `array<Particle>` читает `particle.wgsl`.
+   - `ParticleFrameUniform` — 592 байта: `view_proj @0`, `shadow_view_proj @64`,
+     `camera_position @128`, `camera_right @144`, `camera_up @160`, `light_direction @176`,
+     `light_color @192`, `viewport @208`, `lod @224`, `counts @240`, `projection @256`,
+     `materials @272` (4 блока `ParticleMaterialGpu` по 80 байт). Это раскладка
+     `ParticleFrame` в WGSL-шейдерах частиц, земли и пыли.
+   - `ParticleMaterialGpu` — 80 байт (пять `vec4`: два цвета, PBR, зерно, пыль);
+     `ParticleAppearance` — 16 байт (`seed`, `material`, `size_scale`, `flatness`, все
+     четыре поля по 4 байта); `DrawIndexedIndirectArgs` — 20 байт; `DustParticleGpu` — 64.
    `CUBE_VERTEX_ATTRIBUTES` и `INSTANCE_ATTRIBUTES` — разные массивы; не передавай
    инстансные атрибуты в vertex-layout куба. `light_direction.xyz` направлен **на источник**,
    `light_color.a` — интенсивность, `albedo.rgb` — линейный albedo. ABI частиц описан в
@@ -146,21 +173,35 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
    ловить перевёрнутый обход. Физическая плоскость проходит через `y = 0`, а видимая плита
    смещена на `-GROUND_HALF_EXTENTS.y`: её верхняя грань обязана совпадать с плоскостью
    (это проверяет тест сцены). При изменении размеров/позы плоскости правь обе стороны.
-6. **Порядок проходов и depth.** World pass (и `render`, и `render_particles`) очищает цвет и глубину `1.0`; `Depth32Float`,
-   запись включена, сравнение `Less`, глубина отбрасывается (`StoreOp::Discard`). HUD идёт
-   вторым проходом с `LoadOp::Load`, без depth-теста и без blending; сначала рисуются тени
-   глифов, затем светлый текст. При добавлении полупрозрачных объектов, ещё одного
-   зависимого от глубины прохода или MSAA пересмотри порядок, store-op, sample count и
-   `resolve_target`. В `render_particles` сначала рисуется земля пайплайном боксов, затем
-   частицы пайплайном сфер; оба используют один depth-буфер. HUD-текст не должен попадать
-   в world pass. `sphere.rs` обходит треугольники снаружи (CCW), `Face::Back` обязателен;
-   нормали сферы — радиальные, при равномерном масштабе радиуса их можно не пересчитывать.
+6. **Порядок проходов и depth.** Rigid-путь `Renderer::render` по-прежнему очищает цвет и
+   глубину `1.0`, пишет `Depth32Float` с `Less` и отбрасывает глубину (`StoreOp::Discard`),
+   затем HUD идёт вторым проходом с `LoadOp::Load`, без depth-теста и blending. Particle-путь
+   (`ParticleGpuRenderer::render_world`) строго такой:
+   1. очистить только счётчик эмиссии пыли (`clear_buffer` 4 байта, курсор кольца сохраняется),
+      затем compute-проход: `integrate_dust` (если `dt > 0`), `emit_dust`, `cull_particles`;
+   2. shadow pass: очистить `Depth32Float` 2048×2048 в `1.0`, отрисовать шесть indirect-бакетов
+      в shadow-пайплайне, сохранить карту;
+   3. opaque world pass: очистить цвет и глубину, нарисовать землю (получатель теней), затем
+      шесть LOD-бакетов частиц; глубину сохранить (`StoreOp::Store`) для копирования и пыли;
+   4. `copy_texture_to_texture` всей depth-текстуры в `depth_copy` (тот же формат; для depth
+      копируется весь субресурс, `aspect = All`);
+   5. dust pass: `Load` цвета и глубины, depth write выключен, сравнение `LessEqual`, blend
+      alpha; мягкое пересечение читает `depth_copy`, а не прикреплённую depth-текстуру;
+      после прохода глубина отбрасывается;
+   6. HUD-проход `Load` цвета без depth-теста и без blending.
+   Нельзя одновременно прикрепить depth как render attachment и сэмплировать его: для этого
+   существует отдельная `depth_copy`; при изменении размера её пересоздают вместе с основной.
+   `Face::Back` обязателен для земли, гладких сфер и гранёных камней; все сетки обходятся CCW
+   снаружи, тесты `sphere.rs` это проверяют. HUD-текст не должен попадать в world pass. При
+   добавлении MSAA, ещё одного полупрозрачного прохода или смене store-op пересмотри копию
+   глубины, порядок и `resolve_target`.
 7. **Resize и поверхность.** Используются физические пиксели `window.inner_size()`; аспект
    считается из `config.width / config.height`. `Renderer::resize` для любого ненулевого
    размера **всегда** вызывает `surface.configure`, даже если размер не изменился: этот
    путь также восстанавливает поверхность при `SurfaceError::Lost` / `Outdated`. Не
-   добавляй ранний выход по равенству размеров. Depth-текстура пересоздаётся только при
-   реальном изменении размера. Нулевые размеры (свёрнутое окно) игнорируются. HUD
+   добавляй ранний выход по равенству размеров. Depth-текстура и её `depth_copy` для мягкой
+   пыли пересоздаются только при реальном изменении размера; shadow map 2048×2048
+   фиксирована и не зависит от окна. Нулевые размеры (свёрнутое окно) игнорируются. HUD
    пересчитывает NDC из актуальных `config.width/height` и `scale_factor`; не фиксируй
    его в пикселях одного разрешения. В `app.rs` сохраняй обработку `Timeout`/`Other` и
    `OutOfMemory` по текущей схеме.
@@ -203,15 +244,24 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
     устойчивого «дрожания» при некоторых сочетаниях высоты/вращения; не считай, что любой
     набор стартовых условий автоматически заснёт. Тесты детерминированы при одинаковых шагах.
 12. **ABI и сетка GPU-частиц.** В `crates/simp-particles/src/gpu.rs` держи Rust-структуры
-    в точном соответствии с `gpu/dem.wgsl`; для `GpuParams`, `GpuCollider`, `GridEntry`
-    есть статические `assert!` по размеру.
-    - `GpuParams` — 592 байта: пять `vec4<f32>` (80 байт) и `colliders: Collider[8]`
-      (512 байт). `GpuCollider` — 64 байта: `kind` (0 плоскость, 1 сфера, 2 AABB, 3 OBB),
-      `primary` (нормаль или центр), `shape` (offset/радиус/полуразмеры), `frame`
-      (кватернион OBB `[x, y, z, w]`, для остальных форм ноль). В GPU-путь
-      помещается не больше `MAX_GPU_COLLIDERS = 8`; CPU-путь число не ограничивает.
-      GPU-коллайдеры неподвижны: ветви `compute_forces`/`friction_pass` считают их
-      скорость нулевой. Не выдавай статический OBB за поддержку кинематики на GPU.
+    в точном соответствии с `gpu/dem.wgsl`; для `GpuParams`, `GpuCollider`, `GpuBody`,
+    `GridEntry` есть статические `assert!` по размеру и смещению.
+    - `GpuParams` — 1872 байта: пять `vec4<f32>` (80 байт), `colliders: Collider[8]`
+      (512 байт) и `bodies: Body[8]` (1280 байт). `GpuCollider` — 64 байта: `kind`
+      (0 плоскость, 1 сфера, 2 AABB, 3 OBB), `primary` (нормаль или центр), `shape`
+      (offset/радиус/полуразмеры), `frame` (кватернион OBB `[x, y, z, w]`, для остальных
+      форм ноль). В GPU-путь помещается не больше `MAX_GPU_COLLIDERS = 8` статических
+      коллайдеров; CPU-путь число не ограничивает. Статические коллайдеры неподвижны:
+      ветви `compute_forces`/`friction_pass` считают их скорость нулевой.
+    - `GpuBody` — 160 байт: вложенный `Collider`, затем `center_of_mass: vec4`
+      (xyz — центр масс, w — обратная масса), `linear_velocity`, `angular_velocity` и три
+      столбца `inverse_inertia_x/y/z` мировой обратной инерции (w не используется). Это
+      до `MAX_GPU_BODIES = 8` подвижных/динамических тел; они лежат в том же uniform-блоке,
+      без дополнительного storage-буфера. `counts.w` — теперь число тел (`body_count`), а
+      не число friction-проходов: их задаёт Rust-константа `FRICTION_PASSES`. Для
+      кинематического тела `inverse_mass == 0` и нулевая обратная инерция, но ненулевые
+      скорости. Не путай `GpuBody` со статическим `Collider` и не выдавай лимит 8 за
+      поддержку произвольного числа тел: CPU-путь по-прежнему без лимита.
     - `GridEntry` в WGSL — **четыре скалярных поля** `next, cell_x, cell_y, cell_z`, всего
       16 байт. Не заменяй их на `vec3<i32>` после `next`: WGSL выровняет `vec3` по 16
       байтам, структура станет 32 байта, буферы разъедутся, сетка начнёт терять контакты.
@@ -221,11 +271,18 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
       трения, `previous_velocity` сохраняет скорость до шага. Не перезаписывай её.
     - `state: array<atomic<u32>>`: сначала `table_size` слотов голов (битовые шаблоны
       `i32`, пустая голова — `-1`/`0xffffffff`), затем `N` флагов сна, затем `N` таймеров
-      покоя, хранимых как биты `f32`. Пути: `[0, table_size)` головы,
-      `table_size + i` сон, `table_size + N + i` таймер. `clear_grid` очищает только головы.
+      покоя, хранимых как биты `f32`, затем `MAX_GPU_BODIES * 16` слов импульсов тел.
+      Пути: `[0, table_size)` головы, `table_size + i` сон,
+      `table_size + N + i` таймер, `body_state_base(i) = table_size + 2*N + i*16`.
+      В блоке тела: `normal_linear = 0..2`, `normal_angular = 3..5`,
+      `friction_linear = 6..8`, `friction_angular = 9..11`, `contact_count = 12`.
+      Импульсы — integer-atomicAdd в фиксированной точке с масштабом 16384 (1/16384 Н·с);
+      знак хранится как битовый шаблон `i32`; это делает сумму детерминированной.
+      `clear_grid` очищает только головы, `clear_body_state` — блоки тел. Не смещай
+      границы: `read_sleep_flags` читает префикс `table_size + 2*N`.
     - Compute bind group: 0 `particles` RW, 1 `force_records` RW, 2 `grid_entries` RW,
       3 `state` RW atomic, 4 `params` uniform (в текущем WGSL — binding 4; статические
-      коллайдеры внутри `params`). Это ровно **4 storage-buffer**, потому что
+      коллайдеры и тела внутри `params`). Это ровно **4 storage-buffer**, потому что
       `Renderer`/`gpu_bench`/GPU-тесты запрашивают `downlevel_defaults` с лимитом 4.
       Добавляя storage-буфер, сначала подними лимит во всех трёх местах и проверь адаптеры.
     - `table_size = next_power_of_two(max(4*N, 64))`, размер клетки
@@ -247,8 +304,17 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
     не пересчитывать пружину по уже изменившимся нормальным скоростям; дельты пишутся в
     `force.xyz` и применяются отдельным dispatch `apply_friction`. Нельзя писать скорость
     соседа из `friction_pass`: это гонка между workgroup. Явный GPU-порядок:
-    `clear_grid → build_grid → wake_sleepers → compute_forces → integrate_velocities →
-    (friction_pass → apply_friction) × 4 → integrate_positions`.
+    `clear_grid → clear_body_state → build_grid → wake_sleepers → compute_forces →
+    integrate_velocities → (friction_pass → apply_friction) × 4 → integrate_positions`.
+    Для тел `compute_forces` использует скорость материала на начало шага
+    (`body_point_velocity`), накапливает нормальные реакции в `normal_*`-слова и считает
+    `contact_count`. `friction_pass` использует `body_post_normal_point_velocity` —
+    скорость тела с уже накопленными **нормальными** реакциями, но без трения текущего
+    прохода, — и добавляет равные противоположные касательные импульсы в `friction_*`.
+    Не читай `friction_*` внутри того же `friction_pass`: это гонка между invocation.
+    `read_body_impulses` (Rust) суммирует normal + friction и возвращает
+    `ParticleBodyImpulse`, `contact_count` берёт из слова 12. `clear_body_state` обязателен
+    каждый шаг до `compute_forces`.
     Сон: `DEFAULT_SLEEP_SPEED = 0.06` м/с, `DEFAULT_SLEEP_TIME = 0.5` с, порог пробуждения
     соседом — `2 * sleep_speed = 0.12`; опирающаяся частица ниже порога копит время, по
     достижении — скорость в ноль и `asleep = 1`. Спящие не интегрируются и не порождают
@@ -267,16 +333,25 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
     возвращается в `DemSolver::body_impulses`/`ParticleBodyImpulse`. Нормальная и касательная
     реакции частицы и тела обязаны быть равны и противоположны по импульсу и моменту — не
     применяй импульс к кинематическому/статическому телу (`inverse_mass == 0`).
-    `CoupledWorld::step` — единственный порядок связи: скрипт выставляет позы и скорости
+    `CoupledWorld::step` — порядок связи для CPU: скрипт выставляет позы и скорости
     кинематических тел на конец шага; из всех rigid-тел строятся `ParticleContactBody`;
     `ParticleWorld::step_with_bodies`; импульсы применяются к динамическим телам; затем
-    `physics::World::step` решает контакты тел и интегрирует их. Кинематический
+    `physics::World::step` решает контакты тел и интегрирует их. `CoupledGpuWorld::step`
+    повторяет тот же порядок для GPU: `GpuParticleWorld::step_with_bodies` загружает тела
+    в uniform, `read_body_impulses` синхронно читает маленький буфер реакций, импульсы
+    применяются к динамическим телам, затем шагает `physics::World`. Он принимает не больше
+    `MAX_GPU_BODIES = 8` rigid-тел (в том числе неподвижных, если они переданы как тела), а
+    неограниченный CPU-путь остаётся эталоном. Для GPU-тел нормальные реакции считаются
+    одновременно от скоростей на начало шага и суммируются в фиксированной точке; не
+    выдавай это за последовательный CPU-порядок. Кинематический
     `RigidBody::kinematic_box` имеет `kinematic = true`, `inv_mass = 0`, `awake = true`:
     `World::step` не интегрирует его позу, а скрипт обязан задавать позицию, ориентацию,
     `linear_velocity` и `angular_velocity` до шага. Не заменяй скорость кинематического тела
     нулём в контактном решателе и не разрешай частицам его двигать. Спящую частицу будит
     тело с ненулевой скоростью материала в точке контакта; статическая опора — нет.
-    Ориентированные боксы на GPU — только статические (см. пункт 12). `CoupledWorld` и
+    Ориентированные боксы на GPU поддерживаются и как статические коллайдеры, и как
+    подвижные/динамические контактные тела (см. пункт 12). `CoupledWorld`,
+    `CoupledGpuWorld`, `GpuParticleWorld::set_bodies/step_with_bodies/read_body_impulses` и
     кинематические хелперы остаются в сборке как внутрикрейтовый API, хотя встроенные сцены
     их пока не вызывают; поэтому `coupling` подключён с `#[allow(dead_code)]`, а
     `kinematic_box` — с точечным `#[allow(dead_code)]`. Не удаляй эту функциональность
@@ -285,16 +360,18 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
 15. **Параметры частиц и критерий готовности.** `ParticleMaterial::DRY_SOIL`: плотность 1600,
     stiffness 36 000 Н/м, friction 0.25, restitution 0.12, linear_drag 0.02. Шаг 480 Гц,
     до 16 шагов, `dt` кадра ≤ 0.05 с; шаг 240 Гц с этой жёсткостью непригоден. Демо:
-    GPU 3072 частицы, CPU 1024, радиус 0.065 м, открытый пол `ground(0.0)`. После изменения
+    GPU 12 288 частиц, CPU 1024, радиус 0.065 м, открытый пол `ground(0.0)`. После изменения
     k, трения, радиуса, числа частиц, геометрии пола или порогов сна перезапусти:
     - `cargo run --release -p simp-particles --example pile_bench -- 3072 10`;
-    - `cargo run --release -p simp-particles --features gpu --example gpu_bench -- 3072 12`;
+    - `cargo run --release -p simp-particles --features gpu --example gpu_bench -- 12288 12`;
     - release-тесты с `-- --ignored`;
     - тесты связи (`coupling::tests`, `solver::tests` про тела) при изменении контактной модели.
-    Оба больших теста требуют: через 6 с все 3072 спят, скорости ноль, `y > 0.05`,
-    куча не расплющена. Ориентир на GTX 1070: GPU — все спят к ~5–6 с, высота ~1.4–1.5 м,
-    ~7.4× realtime; CPU 3072 — все спят к ~4 с, высота ~0.75 м, max overlap ~9 мм,
-    ~0.87× realtime; CPU 1024 — ~2.6× realtime. GPU-замер включает три readback в секунду,
+    Оба больших теста требуют: через 6 с все частицы спят (CPU 3072, GPU 12 288), скорости
+    ноль, куча не расплющена. CPU-тест дополнительно проверяет max penetration < 0.02 и
+    `y > 0.05`, GPU-тест — `y > 0.04` (мягкая сфера радиуса 0.065 проседает чуть ниже
+    номинального центра). Ориентир на GTX 1070: GPU 12 288 — все спят к ~6 с, высота
+    ~1.90 м, ~6.1× realtime; CPU 3072 — все спят к ~4 с, высота ~0.75 м, max overlap ~9 мм,
+    ~0.85× realtime; CPU 1024 — ~2.5× realtime. GPU-замер включает три readback в секунду,
     CPU 3072 медленнее реального времени — не называй его real-time. CPU 1024 выбран для
     отзывчивого живого сравнения. Если меняешь число тестов, обнови README/AGENTS.
 16. **Границы, ошибки и безопасность.** Не добавляй ECS, ассет-пайплайн, внешнюю физику,
@@ -305,6 +382,59 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
     возвращаются через `AppError` в `main`; не глотай их и не заменяй на `unwrap()`.
     `Renderer::render` возвращает `wgpu::SurfaceError`, а политику восстановления применяет
     `app.rs`. `SimpApp::take_fatal_error` должен оставаться рабочим.
+17. **Particle Renderer: внешний вид не является физикой.** `ParticleGpuRenderer` читает
+    `ParticleRenderSource` только как read-only storage; DEM-мир ничего не знает о
+    `particle_visuals`, палитре, LOD, тенях и пыли. Не переноси `Appearance`, материалы или
+    эффекты в `crates/simp-particles` и не меняй буфер частиц из render-кода.
+    - **Палитра и внешность.** `particle_visuals.rs` — единственное место для цветов,
+      roughness/metallic, диапазонов размера и распределения материалов. Это визуальные
+      пресеты, а не `ParticleMaterial` DEM. `material_for_particle` (доли 24/38/26/12 %),
+      `mix32` и пороги обязаны бит-в-бит совпадать с `dust.wgsl`; тест фиксирует опорные
+      значения. `appearance_for_particle` детерминирован по индексу; `size_scale ≤ 1`,
+      `flatness` и все оси эллипсоида ≤ 1, радиус `rock_geometry` ≤ 1 — визуал не должен
+      раздувать сферу физического контакта. `appearance_buffer` индексируется исходным
+      номером частицы, а не номером слота в LOD-бакете.
+    - **Отсечение, LOD и indirect.** `particle_cull.wgsl` — единственное место, которое
+      раскладывает частицы по бакетам `bucket = lod * 2 + family`, где family 0 — гладкая
+      сфера (песок/земля), 1 — гранёный камень (гравий/камень). Пороговые радиусы:
+      7.2 / 5.4 / 0.35 px; для сфер LOD 0/1/2 это 20×10, 12×6 и 8×4 сегментов, для камня —
+      подразделения икосферы 2/1/0. Держи `SPHERE_LOD_SEGMENTS`, порядок `mesh_buffers` и
+      порядок `indirect_template` согласованными; stride indirect-записи — 20 байт.
+      `bucket_indirect_buffer` одновременно `INDIRECT | STORAGE`: CPU перед каждым кадром
+      пишет шаблон с `instance_count = 0`, GPU атомарно увеличивает счётчики. Индексация
+      `bucket_instances` и срезы vertex buffer идут с шагом **активного** `counts.x`, а не
+      capacity буфера: CPU-хранилище может быть больше числа частиц. Для видимых частиц
+      рисуются ровно шесть `draw_indexed_indirect`, без per-frame readback.
+    - **Тени.** Карта 2048×2048 `Depth32Float` рендерит все шесть бакетов с
+      `ParticleFrame::shadow_view_proj`; земля и частицы получают её через comparison sampler
+      (3×3 PCF, bias 0.0018 плюс normal offset). Свет частиц — `(-0.45, 0.88, 0.42)` с
+      интенсивностью 1.75, камера и ортобокс ±6.5 м вокруг кучи — константы
+      `particle_renderer.rs`. Меняя камеру, свет, высоту/разброс кучи или ортобокс,
+      перепроверь край карты тени; при необходимости правь `SHADOW_*` и `SHADOW_DEPTH_BIAS`.
+      Shadow pipeline использует те же PBR-меши, но отдельный `vs_shadow`; HUD и `cube.wgsl`
+      в него не входят.
+    - **Пыль.** `prev_velocity` — renderer-owned история скоростей, `dust_particles` — кольцо
+      из `DUST_CAPACITY = 2048` записей по 64 байта. В первом кадре после сброса
+      (`frame_counter == 0`) `emit_dust` только записывает текущие скорости и не эмитит;
+      иначе после reset получился бы ложный залп. Каждый кадр очищается только
+      `emitted_this_frame` (4 байта в начале `dust_state`); `cursor` должен переживать кадры,
+      иначе перезаписывался бы один слот. Бюджет эмиссии и вместимость передаются в
+      `counts.y/z` из Rust (`MAX_DUST_EMISSIONS_PER_FRAME = 48`, `DUST_CAPACITY = 2048`);
+      не дублируй их в WGSL. `app.rs` обязан вызывать `renderer.reset_particle_effects()`
+      после создания нового `ParticleDemo` (и при первом запуске); смена числа частиц также
+      включает сброс. `integrate_dust` использует renderer-время кадра ≤ 0.05 с, а не шаг DEM.
+      Billboards — полупрозрачный проход без записи глубины; мягкое пересечение читает
+      `depth_copy`. `dust.wgsl` (read-write storage, compute) и `dust_render.wgsl`
+      (read-only storage, vertex + fragment) обязаны оставаться раздельными: wgpu не даёт
+      vertex-stage биндить read-write storage и проверяет layout по фактическим binding'ам.
+    - **Лимиты и тесты.** В `cull_particles` и `emit_dust` ровно по 4 storage-buffer на
+      compute-stage — это предел `downlevel_defaults`; не добавляй туда пятый без поднятия
+      лимита везде. Группы bind'ов пересоздаются на кадр намеренно: так CPU и GPU источник
+      частиц идут одним путём. `ParticleFrameUniform` — 592 байта, cull читает его префикс
+      до `counts` (256 байт), ground использует эквивалентный массив из 20 `vec4`; меняешь
+      поля — правь все WGSL-копии и asserts. Тесты визуального слоя находятся в
+      `particle_visuals::tests`, `sphere::tests`, `math::tests`; они не заменяют запуск окна
+      на Vulkan/DX12, потому что naga-валидация и wgpu-пайплайны проверяются только там.
 
 ## Рабочий процесс
 
@@ -317,13 +447,16 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
 3. После правок шейдера, пайплайна, GPU-структур, resize, окна, HUD или тайминга обязательно
    запусти приложение и проверь реальный кадр. `cargo test` сам по себе не ловит ошибки
    валидации wgpu и вёрстки HUD. Для статической кучи полезно снять облако и осевшую кучу.
-   Проверь клавиши 1/2/3, широкий и портретный resize и выход по Esc. Для изменений
-   DEM-алгоритма также запусти `pile_bench`, `gpu_bench` и release-тесты с `-- --ignored`.
+   Для renderer-изменений дополнительно сними кадр во время удара (пыль и тени) и проверь
+   отсутствие `wgpu` validation error в stderr; FPS оценивай по одиночному снимку, а не по
+   серии `PrintWindow` подряд. Проверь клавиши 1/2/3, широкий и портретный resize и выход
+   по Esc. Для изменений DEM-алгоритма также запусти `pile_bench`, `gpu_bench` и
+   release-тесты с `-- --ignored`.
 4. Если изменились поведение, команды, структура модулей или ограничения — обнови
    `README.md`, а при необходимости и этот файл. Язык README и этого файла — русский;
    имена в коде и комментарии в исходниках — английские, как в существующем стиле.
-5. Если изменился ожидаемый кадр, обнови `docs/preview.png` и `docs/falling.png` реальными
-   кадрами клиентской области 1280×720. Не рисуй превью вручную.
+5. Если изменился ожидаемый кадр, обнови `docs/preview.png`, `docs/falling.png` и
+   `docs/dust.png` реальными кадрами клиентской области 1280×720. Не рисуй превью вручную.
 6. В отчёте перечисли, что реально запускалось, и отдельно — что не проверялось
    (например, Linux/macOS или визуальный запуск в headless-среде).
 
@@ -332,13 +465,14 @@ dev-dependency для GPU-примеров и тестов. `app` выбирае
 - [ ] Изменение соответствует запросу; лишних функций и зависимостей нет.
 - [ ] `cargo fmt --all -- --check` проходит.
 - [ ] `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` проходит.
-- [ ] `cargo test --workspace --all-features --locked` проходит (76 обычных тестов).
+- [ ] `cargo test --workspace --all-features --locked` проходит (88 обычных тестов).
 - [ ] `cargo test --release -p simp-particles --all-features --locked -- --ignored` проходит
       (2 больших теста частиц).
 - [ ] `cargo build --release --locked` проходит.
 - [ ] Если затронуты рендер, шейдеры, физика, сцена, HUD, окно или жизненный цикл:
       приложение запущено; проверены заголовок `SIMP Engine v<version>`, фон `#202020`,
       GPU-куча по умолчанию (полёт и осевшая куча), FPS в левом верхнем углу, переключение
-      режимов 1/2/3, resize в широкий и портретный режимы и выход по Esc.
-- [ ] README/AGENTS и `docs/preview.png`/`docs/falling.png` актуальны, если изменилось
+      режимов 1/2/3, resize в широкий и портретный режимы и выход по Esc; для частиц также
+      видны материалы, LOD, тени и пыль во время удара, а stderr не содержит ошибок валидации.
+- [ ] README/AGENTS и `docs/preview.png`/`docs/falling.png`/`docs/dust.png` актуальны, если изменилось
       видимое поведение или структура проекта.

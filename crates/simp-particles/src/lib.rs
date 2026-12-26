@@ -5,7 +5,9 @@
 //! particle storage buffer. See [`Particle`], [`ParticleMaterial`], [`SpatialGrid`],
 //! [`DemSolver`], [`ParticleCollider`], [`ParticleContactBody`], [`ParticleBodyImpulse`] and
 //! [`ParticleWorld`]. The CPU path supports oriented boxes, moving/dynamic contact bodies and
-//! equal-and-opposite body impulses; the GPU path supports static plane/sphere/AABB/OBB shapes.
+//! equal-and-opposite body impulses. The GPU path supports static plane/sphere/AABB/OBB shapes
+//! and up to eight moving/dynamic contact bodies, with per-body impulses read back for a
+//! rigid-body world.
 
 mod math;
 

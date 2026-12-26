@@ -272,6 +272,39 @@ impl Mat4 {
         }
     }
 
+    /// Right-handed orthographic projection with wgpu's `0..=1` depth range.
+    ///
+    /// The camera looks down its local negative Z axis, so geometry between `z_near` and
+    /// `z_far` in front of the eye maps to depth `0` and `1` respectively.
+    pub fn orthographic_rh(
+        left: f32,
+        right: f32,
+        bottom: f32,
+        top: f32,
+        z_near: f32,
+        z_far: f32,
+    ) -> Self {
+        debug_assert!(left < right && bottom < top);
+        debug_assert!(z_near > 0.0 && z_far > z_near);
+
+        let inverse_width = (right - left).recip();
+        let inverse_height = (top - bottom).recip();
+        let inverse_depth = (z_near - z_far).recip();
+        Self {
+            columns: [
+                [2.0 * inverse_width, 0.0, 0.0, 0.0],
+                [0.0, 2.0 * inverse_height, 0.0, 0.0],
+                [0.0, 0.0, inverse_depth, 0.0],
+                [
+                    -(right + left) * inverse_width,
+                    -(top + bottom) * inverse_height,
+                    z_near * inverse_depth,
+                    1.0,
+                ],
+            ],
+        }
+    }
+
     /// Right-handed view matrix: the camera looks down its local negative Z axis.
     pub fn look_at_rh(eye: Vec3, target: Vec3, up: Vec3) -> Self {
         let forward = (target - eye).normalized();
@@ -443,6 +476,16 @@ mod tests {
             let clip = projection * [0.0, 0.0, view_z, 1.0];
             assert_close(clip[2] / clip[3], expected_depth);
         }
+    }
+
+    #[test]
+    fn orthographic_projection_maps_the_shadow_box_to_the_unit_cube() {
+        let projection = Mat4::orthographic_rh(-4.0, 6.0, -2.0, 3.0, 1.0, 21.0);
+
+        let near_left = projection * [-4.0, 3.0, -1.0, 1.0];
+        let far_right = projection * [6.0, -2.0, -21.0, 1.0];
+        assert_array_close(near_left, [-1.0, 1.0, 0.0, 1.0]);
+        assert_array_close(far_right, [1.0, -1.0, 1.0, 1.0]);
     }
 
     #[test]

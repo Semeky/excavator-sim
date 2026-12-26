@@ -10,7 +10,7 @@ fn main() {
     let count: usize = arguments
         .next()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(3_072);
+        .unwrap_or(12_288);
     let seconds: f32 = arguments
         .next()
         .and_then(|value| value.parse().ok())

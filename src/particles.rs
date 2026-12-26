@@ -7,13 +7,13 @@ use simp_particles::{
     ground, pour_pile, Particle, ParticleMaterial, ParticleWorld, DEFAULT_STEP_SECONDS,
 };
 
-/// Several thousand grains for the compute path.
-pub const GPU_PARTICLE_COUNT: usize = 3_072;
+/// Twelve thousand grains for the compute path.
+pub const GPU_PARTICLE_COUNT: usize = 12_288;
 /// A lighter pile keeps the interactive CPU comparison responsive.
 pub const CPU_PARTICLE_COUNT: usize = 1_024;
 pub const PARTICLE_RADIUS: f32 = 0.065;
 pub const GROUND_HALF_EXTENTS: Vec3 = Vec3::new(12.0, 0.22, 12.0);
-pub const GROUND_ALBEDO_SRGB: [u8; 3] = [0x39, 0x43, 0x4F];
+pub const GROUND_ALBEDO_SRGB: [u8; 3] = [0x46, 0x42, 0x3B];
 
 /// One frame of particle render input.
 pub enum ParticleRenderSource<'a> {
@@ -47,7 +47,7 @@ impl ParticleDemo {
         Self::from_backend(Backend::Cpu(Box::new(world)), CPU_PARTICLE_COUNT)
     }
 
-    /// Builds the GPU pile, uploading 3072 particles and a single floor collider.
+    /// Builds the GPU pile, uploading 12288 particles and a single floor collider.
     pub fn gpu(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let material = ParticleMaterial::default();
         let particles = pour_pile(GPU_PARTICLE_COUNT, PARTICLE_RADIUS, &material, 0.0);

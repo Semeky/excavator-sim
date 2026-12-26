@@ -4,6 +4,8 @@ mod coupling;
 mod cube;
 mod hud;
 mod math;
+mod particle_renderer;
+mod particle_visuals;
 mod particles;
 mod physics;
 mod renderer;
