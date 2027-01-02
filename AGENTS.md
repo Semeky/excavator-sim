@@ -14,7 +14,12 @@
 Выполнять из корня репозитория. PowerShell-примеры; синтаксис Cargo одинаков на всех ОС.
 
 ```powershell
-cargo test --workspace --all-features --locked                         # обычные тесты
+# Зачётный прогон: отсутствие GPU — ошибка теста.
+$env:SIMP_REQUIRE_GPU = "1"
+cargo test --workspace --all-features --locked
+# Headless/CPU-прогон: пропуск GPU-тестов допустим и печатает причину.
+Remove-Item Env:SIMP_REQUIRE_GPU -ErrorAction SilentlyContinue
+cargo test --workspace --all-features --locked
 cargo fmt --all -- --check                                            # форматирование
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo build --release --locked                                        # release-сборка
@@ -24,7 +29,7 @@ cargo run --release --locked                                          # прил
 - Перед `cargo build --release` закрой запущенный `simp-engine.exe`: Windows не перезаписывает занятый файл.
 - Используй `--locked`. `Cargo.lock` — часть проекта; меняй его только при намеренном изменении зависимостей.
 - `cargo run` открывает окно и блокирует терминал. После правок шейдеров, пайплайнов, GPU-структур, окна, HUD или таймингов запусти приложение и проверь реальный кадр: unit-тесты не ловят все ошибки валидации wgpu.
-- GPU-тест без доступного адаптера может быть пропущен. Пропуск не подтверждает GPU-проверку; GPU-профилировщики и GPU-регрессии без адаптера падают.
+- GPU-тест без доступного адаптера может быть пропущен только при снятом `SIMP_REQUIRE_GPU`: пропуск печатает причину и имя переменной и не подтверждает GPU-проверку. С `SIMP_REQUIRE_GPU=1` отсутствие адаптера или устройства — ошибка. GPU-профилировщики и GPU-регрессии без адаптера падают в любом режиме.
 
 Игнорируемые (`--ignored`) проверки запускать **строго по одной**, в release, при закрытом приложении и без других GPU-тестов:
 

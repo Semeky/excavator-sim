@@ -176,22 +176,31 @@ mod tests {
     use crate::physics::DEFAULT_FIXED_DT;
     use simp_particles::ParticleMaterial;
 
-    fn gpu_test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    fn gpu_test_device(label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        }))
-        .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+            .ok()
+        else {
+            simp_particles::gpu::test_support::allow_skip(label, "no compute adapter");
+            return None;
+        };
+        let Some(device) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SIMP GPU coupling unit-test device"),
             required_features: wgpu::Features::empty(),
             required_limits: simp_particles::gpu::compute_device_limits(&adapter),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .ok()
+        .ok() else {
+            simp_particles::gpu::test_support::allow_skip(label, "no compute device");
+            return None;
+        };
+        Some(device)
     }
 
     #[test]
@@ -261,8 +270,7 @@ mod tests {
 
     #[test]
     fn gpu_coupled_world_matches_the_cpu_coupled_world_and_conserves_momentum() {
-        let Some((device, queue)) = gpu_test_device() else {
-            eprintln!("no compute adapter; skipping GPU coupling test");
+        let Some((device, queue)) = gpu_test_device("GPU coupling test") else {
             return;
         };
         let material = ParticleMaterial {

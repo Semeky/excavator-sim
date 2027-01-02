@@ -32,6 +32,8 @@ const NO_CLUSTER: u32 = 0xffffffffu;
 struct SoilSurfaceParams {
     // x = half extent (m), y = cell size, z = inverse cell size, w = splat radius.
     grid: vec4<f32>,
+    // xy = world-space x/z centre of the cell-aligned soil field.
+    origin: vec4<f32>,
     // x = fraction of particle radius added to the column top, y = particle count,
     // z = maximum grain speed for inclusion, w = 1 once the visual skin is allowed to form.
     surface: vec4<f32>,
@@ -81,7 +83,8 @@ fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let top = max(0.0, particle.position.y + particle.radius * surface_params.surface.x);
     let top_bits = bitcast<u32>(top);
     let cell_size = surface_params.grid.y;
-    let shifted_xz = particle.position.xz
+    let origin = surface_params.origin.xy;
+    let shifted_xz = particle.position.xz - origin
         + vec2<f32>(surface_params.grid.x, surface_params.grid.x);
     let base = vec2<i32>(floor(shifted_xz * surface_params.grid.z));
     var steel_mask = 0u;
@@ -99,7 +102,7 @@ fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
             ) {
                 continue;
             }
-            let center = (vec2<f32>(cell) + vec2<f32>(0.5)) * cell_size
+            let center = origin + (vec2<f32>(cell) + vec2<f32>(0.5)) * cell_size
                 - vec2<f32>(surface_params.grid.x, surface_params.grid.x);
             if (distance(center, particle.position.xz) > surface_params.grid.w) {
                 continue;

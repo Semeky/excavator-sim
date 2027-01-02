@@ -6,10 +6,10 @@
 //! which decides when a particle scene has to be rebuilt.
 //!
 //! Material, particle-count and drop-height edits are *staged*: they are applied when the
-//! application restarts the particle scene (the RESTART button, R, or the 2/3 keys), and
+//! application restarts the particle scene (the RESTART button, R, or F4), and
 //! until then the displayed scene keeps the previously applied configuration. The display
-//! mode is the one exception: it takes effect immediately because it only changes how the
-//! renderer draws the existing particles.
+//! modes (1/2/3 and their buttons) are the one exception: they take effect immediately
+//! because they only change how the renderer draws the existing particles.
 
 use crate::hud::{append_rectangle, append_text, text_width, UiVertex};
 use crate::particle_view::ParticleDisplayMode;

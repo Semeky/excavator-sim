@@ -120,6 +120,7 @@ struct GpuPipelines {
     clear_body_state: wgpu::ComputePipeline,
     build_grid: wgpu::ComputePipeline,
     wake_sleepers: wgpu::ComputePipeline,
+    wake_bonded_clusters: wgpu::ComputePipeline,
     compute_forces: wgpu::ComputePipeline,
     integrate_velocities: wgpu::ComputePipeline,
     friction_pass: wgpu::ComputePipeline,
@@ -280,12 +281,13 @@ impl GpuParticleWorld {
             wgpu::BufferUsages::STORAGE,
         );
         // Heads + sleep flags + sleep timers + per-body impulse accumulators + bond
-        // alive/break flags + the fixed per-particle bond link table share one atomic buffer.
+        // alive/break flags + the fixed per-particle bond link table + the contact cache and
+        // the bond-wake signal share one atomic buffer.
         let bond_active_offset =
             table_size + particle_count * 2 + MAX_GPU_BODIES * BODY_STATE_WORDS;
         let bond_link_offset = bond_active_offset + bond_count;
         // 32 cached contacts plus a count per grain; overflow uses the full hash search.
-        let state_words = bond_link_offset + particle_count * (MAX_BONDS_PER_PARTICLE + 33);
+        let state_words = bond_link_offset + particle_count * (MAX_BONDS_PER_PARTICLE + 33) + 1;
         let mut state_data = vec![0_u32; state_words];
         state_data[..table_size].fill(u32::MAX);
         state_data[bond_active_offset..bond_link_offset].fill(1);
@@ -354,6 +356,10 @@ impl GpuParticleWorld {
             clear_body_state: make_pipeline("SIMP clear body impulses", "clear_body_state"),
             build_grid: make_pipeline("SIMP build spatial hash", "build_grid"),
             wake_sleepers: make_pipeline("SIMP wake particles", "wake_sleepers"),
+            wake_bonded_clusters: make_pipeline(
+                "SIMP wake bonded clusters",
+                "wake_bonded_clusters",
+            ),
             compute_forces: make_pipeline("SIMP DEM normal forces", "compute_forces"),
             integrate_velocities: make_pipeline(
                 "SIMP DEM integrate velocities",
@@ -598,6 +604,10 @@ impl GpuParticleWorld {
                 pass.dispatch_workgroups(particle_groups, 1, 1);
                 pass.set_pipeline(&self.pipelines.wake_sleepers);
                 pass.dispatch_workgroups(particle_groups, 1, 1);
+                if self.bond_count > 0 {
+                    pass.set_pipeline(&self.pipelines.wake_bonded_clusters);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
                 pass.set_pipeline(&self.pipelines.compute_forces);
                 pass.dispatch_workgroups(particle_groups, 1, 1);
                 if self.bond_count > 0 {
@@ -933,6 +943,40 @@ fn read_buffer_range<T: Pod>(
     result
 }
 
+/// Policy shared by every GPU test in the workspace.
+///
+/// A missing adapter is tolerated by default for headless CPU-only runs. Setting
+/// `SIMP_REQUIRE_GPU=1` turns that silent skip into a test failure so a verification run
+/// cannot pass without exercising the GPU path.
+#[doc(hidden)]
+pub mod test_support {
+    /// Environment variable that upgrades a missing-GPU skip into a failure.
+    pub const REQUIRE_GPU_ENV: &str = "SIMP_REQUIRE_GPU";
+
+    /// Parses the value of [`REQUIRE_GPU_ENV`].
+    pub fn parse_require_gpu(value: Option<&str>) -> bool {
+        matches!(
+            value.map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+        )
+    }
+
+    /// Returns whether the current process requires a working GPU.
+    pub fn gpu_required() -> bool {
+        parse_require_gpu(std::env::var(REQUIRE_GPU_ENV).ok().as_deref())
+    }
+
+    /// Reports an unavailable GPU test. Panics when `SIMP_REQUIRE_GPU=1` is set.
+    pub fn allow_skip(label: &str, reason: &str) {
+        if gpu_required() {
+            panic!("{label} requires a GPU, but {reason} while {REQUIRE_GPU_ENV}=1 is set");
+        }
+        eprintln!(
+            "skipping {label}: {reason}; set {REQUIRE_GPU_ENV}=1 to make this failure instead"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,22 +984,31 @@ mod tests {
     use crate::world::ParticleWorld;
     use crate::{pour_pile, DEFAULT_STEP_SECONDS};
 
-    fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    fn test_device(label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        }))
-        .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+            .ok()
+        else {
+            crate::gpu::test_support::allow_skip(label, "no compute adapter");
+            return None;
+        };
+        let Some(device) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SIMP Particles unit-test device"),
             required_features: wgpu::Features::empty(),
             required_limits: compute_device_limits(&adapter),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .ok()
+        .ok() else {
+            crate::gpu::test_support::allow_skip(label, "no compute device");
+            return None;
+        };
+        Some(device)
     }
 
     fn apply_test_body_impulse(body: &mut ParticleContactBody, impulse: ParticleBodyImpulse) {
@@ -969,8 +1022,31 @@ mod tests {
     }
 
     #[test]
+    fn gpu_requirement_policy_parses_explicit_values() {
+        for value in ["1", "true", "TRUE", "yes", "YES", "on", "ON", " 1 "] {
+            assert!(
+                test_support::parse_require_gpu(Some(value)),
+                "{value:?} must require a GPU"
+            );
+        }
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            assert!(
+                !test_support::parse_require_gpu(value),
+                "{value:?} must allow a documented skip"
+            );
+        }
+    }
+
+    #[test]
     fn gpu_dense_contacts_dissipate_small_spin_without_jacobi_overshoot() {
-        let Some((device, queue)) = test_device() else {
+        let Some((device, queue)) = test_device("GPU dense-contact spin test") else {
             return;
         };
         let material = ParticleMaterial {
@@ -1010,7 +1086,7 @@ mod tests {
 
     #[test]
     fn gpu_contact_cache_overflow_preserves_contacts_and_momentum() {
-        let Some((device, queue)) = test_device() else {
+        let Some((device, queue)) = test_device("GPU contact-cache overflow test") else {
             return;
         };
         let material = ParticleMaterial {
@@ -1053,8 +1129,7 @@ mod tests {
 
     #[test]
     fn gpu_normal_collision_matches_the_cpu_reference() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU parity test");
+        let Some((device, queue)) = test_device("GPU parity test") else {
             return;
         };
         let material = ParticleMaterial::default();
@@ -1095,8 +1170,7 @@ mod tests {
 
     #[test]
     fn gpu_tray_pile_settles_and_goes_to_sleep() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU pile test");
+        let Some((device, queue)) = test_device("GPU pile test") else {
             return;
         };
         let material = ParticleMaterial::default();
@@ -1121,8 +1195,7 @@ mod tests {
 
     #[test]
     fn gpu_static_oriented_box_matches_the_cpu_contact() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU oriented-box test");
+        let Some((device, queue)) = test_device("GPU oriented-box test") else {
             return;
         };
         let material = ParticleMaterial::default();
@@ -1157,8 +1230,7 @@ mod tests {
 
     #[test]
     fn gpu_friction_drives_angular_velocity_like_the_cpu_reference() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU spin test");
+        let Some((device, queue)) = test_device("GPU spin test") else {
             return;
         };
         let material = ParticleMaterial {
@@ -1214,8 +1286,7 @@ mod tests {
 
     #[test]
     fn gpu_moving_kinematic_body_matches_the_cpu_reference() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU moving-body test");
+        let Some((device, queue)) = test_device("GPU moving-body test") else {
             return;
         };
         let material = ParticleMaterial {
@@ -1272,8 +1343,7 @@ mod tests {
 
     #[test]
     fn gpu_dynamic_body_impulses_match_the_cpu_reference() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU dynamic-body test");
+        let Some((device, queue)) = test_device("GPU dynamic-body test") else {
             return;
         };
         let material = ParticleMaterial {
@@ -1358,8 +1428,7 @@ mod tests {
 
     #[test]
     fn gpu_body_friction_spins_a_dynamic_box() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU body-friction test");
+        let Some((device, queue)) = test_device("GPU body-friction test") else {
             return;
         };
         let material = ParticleMaterial {
@@ -1398,8 +1467,7 @@ mod tests {
 
     #[test]
     fn gpu_moving_body_wakes_a_sleeping_particle() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU wake test");
+        let Some((device, queue)) = test_device("GPU wake test") else {
             return;
         };
         let material = ParticleMaterial::default();
@@ -1429,10 +1497,76 @@ mod tests {
     }
 
     #[test]
+    fn gpu_wake_cascade_reaches_the_far_end_of_a_bonded_chain() {
+        let Some((device, queue)) = test_device("GPU bond wake cascade test") else {
+            return;
+        };
+        let material = ParticleMaterial {
+            linear_drag: 0.0,
+            bond_damping: 0.0,
+            cohesion: 0.0,
+            bond_tensile_strength: 1.0e12,
+            bond_compressive_strength: 1.0e12,
+            bond_shear_strength: 1.0e12,
+            ..ParticleMaterial::DRY_SOIL
+        };
+        let particles: Vec<_> = (0..8)
+            .map(|index| Particle::from_material([index as f32 * 0.13, 0.0, 0.0], 0.065, &material))
+            .collect();
+        let bonds = crate::create_bonds(&particles, &material, 0.14);
+        assert_eq!(bonds.len(), particles.len() - 1);
+        let settle_steps = ((DEFAULT_SLEEP_TIME + 0.1) / DEFAULT_STEP_SECONDS).ceil() as u32;
+
+        let mut cpu =
+            ParticleWorld::new_with_bonds(particles.clone(), bonds.clone(), material, Vec::new());
+        cpu.solver_mut().set_gravity([0.0; 3]);
+        for _ in 0..settle_steps {
+            cpu.step(DEFAULT_STEP_SECONDS);
+        }
+        assert_eq!(cpu.solver().sleeping_count(), particles.len());
+        // Only the near end receives an impulse. The far end is seven intact bonds away.
+        cpu.particles_mut()[0].velocity = [0.01, 0.0, 0.0];
+        cpu.step(DEFAULT_STEP_SECONDS);
+        let cpu_awake = particles.len() - cpu.solver().sleeping_count();
+        assert_eq!(
+            cpu_awake,
+            particles.len(),
+            "the CPU reference did not wake the whole chain"
+        );
+
+        let mut gpu =
+            GpuParticleWorld::new_with_bonds(&device, &queue, &particles, &bonds, &material, &[]);
+        gpu.set_gravity([0.0; 3]);
+        gpu.step_many(DEFAULT_STEP_SECONDS, settle_steps);
+        assert_eq!(gpu.sleeping_count(), particles.len());
+        gpu.step(DEFAULT_STEP_SECONDS);
+        assert_eq!(
+            gpu.sleeping_count(),
+            particles.len(),
+            "a fully sleeping bonded chain woke without a trigger"
+        );
+
+        let mut launched = gpu.read_particles();
+        launched[0].velocity = [0.01, 0.0, 0.0];
+        queue.write_buffer(&gpu.particle_buffer, 0, bytemuck::cast_slice(&launched));
+        gpu.step(DEFAULT_STEP_SECONDS);
+        let flags = gpu.read_sleep_flags();
+        assert_eq!(
+            flags.last(),
+            Some(&0),
+            "the far end stayed asleep after the near end was woken"
+        );
+        let gpu_awake = flags.iter().filter(|flag| **flag == 0).count();
+        assert_eq!(
+            gpu_awake, cpu_awake,
+            "GPU and CPU awoke different numbers of chain grains"
+        );
+    }
+
+    #[test]
     #[ignore = "large GPU regression; run with --release --features gpu -- --ignored"]
     fn gpu_large_open_floor_pile_sleeps() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping large GPU pile test");
+        let Some((device, queue)) = test_device("large GPU pile test") else {
             return;
         };
         let material = ParticleMaterial::default();
@@ -1463,8 +1597,7 @@ mod tests {
 
     #[test]
     fn gpu_bonded_clod_free_flight_matches_the_cpu_reference() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU bonded free-flight test");
+        let Some((device, queue)) = test_device("GPU bonded free-flight test") else {
             return;
         };
         let material = ParticleMaterial::DRY_SOIL;
@@ -1524,8 +1657,7 @@ mod tests {
 
     #[test]
     fn gpu_bonded_clod_breaks_on_high_drop_and_settles_into_wide_heap() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping GPU bonded impact test");
+        let Some((device, queue)) = test_device("GPU bonded impact test") else {
             return;
         };
         let material = ParticleMaterial::DRY_SOIL;
