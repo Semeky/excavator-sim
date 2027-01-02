@@ -1,3 +1,11 @@
+<!-- PROJECT SHIELDS -->
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![Release][release-shield]][release-url]
+[![Downloads][downloads-shield]][downloads-url]
+
 <!-- PROJECT STACK -->
 [![Rust][Rust-badge]][Rust-url]
 [![wgpu][wgpu-badge]][wgpu-url]
@@ -72,17 +80,6 @@
 * **Встроенный редактор** — четыре пресета, 14 физических свойств, число частиц и высота сброса, а также кнопки режимов отображения. Панель не зависит от внешних UI-библиотек.
 
 Сцена запускается с GPU-грунтом `DrySoil`, 2048 частицами, зазором до пола 0.5 м и режимом `1 SOIL`. Машина стоит на плоском полу; грунт взаимодействует с её кинематическими OBB, но не создаёт обратной динамической реакции на экскаватор.
-
-
-
-### Project Shields
-
-[![Contributors][contributors-shield]][contributors-url]
-[![Forks][forks-shield]][forks-url]
-[![Stargazers][stars-shield]][stars-url]
-[![Issues][issues-shield]][issues-url]
-[![Release][release-shield]][release-url]
-[![Downloads][downloads-shield]][downloads-url]
 
 
 
