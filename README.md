@@ -1,20 +1,8 @@
-<!-- Improved compatibility of back to top link: see https://github.com/othneildrew/Best-README-Template/pull/73 -->
-<a id="readme-top"></a>
-<!--
-*** README подготовлен по шаблону Best-README-Template:
-*** https://github.com/othneildrew/Best-README-Template
-*** Спасибо othneildrew за шаблон.
--->
-
-
-
-<!-- PROJECT SHIELDS -->
-[![Contributors][contributors-shield]][contributors-url]
-[![Forks][forks-shield]][forks-url]
-[![Stargazers][stars-shield]][stars-url]
-[![Issues][issues-shield]][issues-url]
-[![Release][release-shield]][release-url]
-[![Downloads][downloads-shield]][downloads-url]
+<!-- PROJECT STACK -->
+[![Rust][Rust-badge]][Rust-url]
+[![wgpu][wgpu-badge]][wgpu-url]
+[![winit][winit-badge]][winit-url]
+[![WGSL][wgsl-badge]][wgsl-url]
 
 
 
@@ -46,10 +34,6 @@
   <ol>
     <li>
       <a href="#about-the-project">О проекте</a>
-      <ul>
-        <li><a href="#built-with">Технологии</a></li>
-        <li><a href="#gallery">Галерея</a></li>
-      </ul>
     </li>
     <li>
       <a href="#getting-started">Начало работы</a>
@@ -67,10 +51,7 @@
       </ul>
     </li>
     <li><a href="#roadmap">Планы и ограничения</a></li>
-    <li><a href="#contributing">Участие в разработке</a></li>
     <li><a href="#license">Лицензия</a></li>
-    <li><a href="#contact">Контакты</a></li>
-    <li><a href="#acknowledgments">Благодарности</a></li>
   </ol>
 </details>
 
@@ -92,28 +73,16 @@
 
 Сцена запускается с GPU-грунтом `DrySoil`, 2048 частицами, зазором до пола 0.5 м и режимом `1 SOIL`. Машина стоит на плоском полу; грунт взаимодействует с её кинематическими OBB, но не создаёт обратной динамической реакции на экскаватор.
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 
+### Project Shields
 
-### Built With
-
-* [![Rust][Rust-badge]][Rust-url]
-* [![wgpu][wgpu-badge]][wgpu-url]
-* [![winit][winit-badge]][winit-url]
-* [![WGSL][wgsl-badge]][wgsl-url]
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
-
-### Gallery
-
-| Экскаватор | Связный комок в полёте | Удар, пыль и разлёт комков |
-| :-: | :-: | :-: |
-| ![Сцена экскаватора](docs/excavator.png) | ![Комок грунта в полёте](docs/falling.png) | ![Удар комка о площадку](docs/dust.png) |
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![Release][release-shield]][release-url]
+[![Downloads][downloads-shield]][downloads-url]
 
 
 
@@ -145,8 +114,6 @@
 
 > **Примечание.** В репозитории нет готовых бинарников для Linux и macOS. Команды Cargo кроссплатформенные, но эти платформы пока не проверялись.
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
 
 
 <!-- USAGE EXAMPLES -->
@@ -177,8 +144,6 @@
 
 Как загрузить ковш: раскройте его клавишей **U**, вынесите рукоять **J** и опустите стрелу **K** к куче. **O + L** загребают с подтягиванием рукояти, **I** или **O + I** поднимают ковш с грунтом. **Q/E** переносят груз поворотом платформы, а **U** с наклоном рукояти помогает его высыпать. Грунт удерживается контактами со стенками и дном ковша, трением и тяжестью; частицы не приклеиваются к ковшу, поэтому перевёрнутый или переполненный ковш может просыпать часть груза.
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
 
 
 ### Editor
@@ -193,8 +158,6 @@
 
 Колесо мыши прокручивает панель, если окно невысокое. Вся выбранная масса грунта создаётся сразу одним связным комком и падает под DEM; непрерывной подачи грунта в интерактивной сцене нет.
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
 
 
 ### Display Modes
@@ -206,8 +169,6 @@
 | **3** | `BOTH` | Грунтовые слои и физические сферы вместе. |
 
 Режимы переключаются кнопками панели или клавишами **1/2/3** мгновенно и не требуют перезапуска. Это только визуальные слои: физика, контакты и связи не меняются.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 
 
@@ -234,73 +195,12 @@
 
 Идеи и известные проблемы: [Issues](https://github.com/Semeky/excavator-sim/issues).
 
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
-
-<!-- CONTRIBUTING -->
-## Contributing
-
-Вклад приветствуется. Если у вас есть идея или найден баг, создайте [issue](https://github.com/Semeky/excavator-sim/issues). Для изменений кода удобен обычный поток через fork и pull request:
-
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
-
-Перед отправкой PR выполните проверки из корня репозитория:
-
-```powershell
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
-cargo build --release --locked
-```
-
-GPU-тесты требуют доступного адаптера и пропускаются с сообщением, если его нет. После правок шейдеров, пайплайнов, GPU-структур, окна, HUD или таймингов запустите приложение и проверьте реальный кадр. Инженерные инварианты и детали архитектуры — в [AGENTS.md](AGENTS.md).
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-### Top contributors:
-
-<a href="https://github.com/Semeky/excavator-sim/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=Semeky/excavator-sim" alt="contrib.rocks image" />
-</a>
-
 
 
 <!-- LICENSE -->
 ## License
 
 Открытая лицензия пока не добавлена: файл `LICENSE` отсутствует. До добавления лицензии у проекта нет условий открытой лицензии для повторного использования, распространения или изменения кода. Если вы хотите использовать SIMP Engine вне личного ознакомления, свяжитесь с автором.
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
-
-<!-- CONTACT -->
-## Contact
-
-Автор — **Semeky** — [@Semeky](https://github.com/Semeky)
-
-Project Link: [https://github.com/Semeky/excavator-sim](https://github.com/Semeky/excavator-sim)
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
-
-
-
-<!-- ACKNOWLEDGMENTS -->
-## Acknowledgments
-
-* [Best-README-Template](https://github.com/othneildrew/Best-README-Template) — структура этого README
-* [Rust](https://www.rust-lang.org/) — язык проекта
-* [wgpu](https://wgpu.rs/) — графический API и WGSL-шейдеры
-* [winit](https://github.com/rust-windowing/winit) — окно и ввод
-* [bytemuck](https://github.com/Lokathor/bytemuck) и [pollster](https://github.com/zesterer/pollster) — сериализация GPU-структур и блокирующее ожидание
-* [Blender](https://www.blender.org/) — исходная модель экскаватора и экспорт меша
-
-<p align="right">(<a href="#readme-top">back to top</a>)</p>
 
 
 
