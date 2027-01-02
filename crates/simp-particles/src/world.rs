@@ -70,6 +70,16 @@ impl ParticleWorld {
         }
     }
 
+    /// Adds fresh grains without discarding existing contacts, bonds or sleeping state.
+    pub fn append_particles(&mut self, grains: &[Particle]) {
+        assert!(grains.iter().all(|p| p.mass.is_finite()
+            && p.mass > 0.0
+            && p.radius.is_finite()
+            && p.radius > 0.0
+            && p.position.iter().chain(&p.velocity).all(|v| v.is_finite())));
+        self.particles.extend_from_slice(grains);
+    }
+
     pub fn particles(&self) -> &[Particle] {
         &self.particles
     }

@@ -15,6 +15,7 @@ struct ClodInstance {
     axis_y: vec4<f32>,
     axis_z: vec4<f32>,
     identity: vec4<u32>,
+    anchor: vec4<f32>,
 }
 
 struct ParticleMaterial {
@@ -40,6 +41,7 @@ struct ParticleFrame {
     materials: array<ParticleMaterial, 4>,
 }
 
+@group(0) @binding(1) var<uniform> steel: SoilBarrierParams;
 @group(0) @binding(0) var<uniform> frame: ParticleFrame;
 @group(1) @binding(0) var<storage, read> clod_instances: array<ClodInstance>;
 @group(1) @binding(1) var<storage, read> clod_list: array<u32>;
@@ -264,6 +266,28 @@ fn clod_world_normal(local_normal: vec3<f32>, instance: ClodInstance) -> vec3<f3
     );
 }
 
+struct SteelClippedPoint {
+    position: vec3<f32>,
+    normal: vec3<f32>,
+}
+
+fn clip_to_steel(point: vec3<f32>, normal: vec3<f32>, instance: ClodInstance) -> SteelClippedPoint {
+    let mask = bitcast<u32>(instance.anchor.w);
+    if (mask == 0u) { return SteelClippedPoint(point, normal); }
+    var hit = vec4<f32>(0.0, 0.0, 0.0, 2.0);
+    for (var b = 0u; b < 8u; b += 1u) {
+        if ((mask & (1u << b)) == 0u) { continue; }
+        let candidate = soil_barrier_hit(instance.anchor.xyz, point, steel.barriers[b]);
+        if (candidate.w < hit.w) { hit = candidate; }
+    }
+    if (hit.w <= 1.0) {
+        // Stop the lumpy fitted surface on this side of the plate, including shadow geometry.
+        let clipped = mix(instance.anchor.xyz, point, hit.w) + hit.xyz * 0.001;
+        return SteelClippedPoint(clipped, -hit.xyz);
+    }
+    return SteelClippedPoint(point, normal);
+}
+
 @vertex
 fn vs_main(
     input: VertexInput,
@@ -274,12 +298,13 @@ fn vs_main(
     let unit = normalize(input.position);
     let seed = instance.identity.x;
     let surface = clod_surface(unit, instance, seed);
-    let world_position = clod_world_position(surface.local, instance);
+    let clipped = clip_to_steel(clod_world_position(surface.local, instance), clod_world_normal(surface.normal, instance), instance);
+    let world_position = clipped.position;
 
     var output: VertexOutput;
     output.clip_position = frame.view_proj * vec4<f32>(world_position, 1.0);
     output.world_position = world_position;
-    output.world_normal = clod_world_normal(surface.normal, instance);
+    output.world_normal = clipped.normal;
     output.detail_position = surface.local;
     output.material_index = instance.identity.y;
     output.grain_seed = seed;
@@ -295,7 +320,7 @@ fn vs_shadow(
     let instance = clod_instances[clod_index];
     let unit = normalize(input.position);
     let surface = clod_local_point(unit, clod_extent(instance), instance.identity.x);
-    let world_position = clod_world_position(surface, instance);
+    let world_position = clip_to_steel(clod_world_position(surface, instance), vec3<f32>(0.0), instance).position;
     var output: ShadowOutput;
     output.clip_position = frame.shadow_view_proj * vec4<f32>(world_position, 1.0);
     return output;

@@ -379,7 +379,14 @@ impl DemSolver {
                     &particles[other_index],
                     material,
                     reduced_mass,
+                    dt,
                 ) {
+                    // Adhesion supplies tensile traction without removing the compressive friction load.
+                    let normal_impulse = (normal_force
+                        + material
+                            .cohesion_force(particle.radius.min(particles[other_index].radius)))
+                    .max(0.0)
+                        * dt;
                     if first_sleeping || second_sleeping {
                         // A sleeping neighbour is an immovable support for the awake one.
                         let (awake, support_normal) = if first_sleeping {
@@ -395,7 +402,7 @@ impl DemSolver {
                             target: ContactTarget::Static,
                             normal: support_normal,
                             first_lever: scale(support_normal, -(awake_radius - 0.5 * penetration)),
-                            normal_impulse: normal_force * dt,
+                            normal_impulse,
                         });
                         self.in_contact[awake] = true;
                         return;
@@ -416,7 +423,7 @@ impl DemSolver {
                         },
                         normal,
                         first_lever: scale(normal, particle.radius - 0.5 * penetration),
-                        normal_impulse: normal_force * dt,
+                        normal_impulse,
                     });
                     self.in_contact[index] = true;
                     self.in_contact[other_index] = true;
@@ -428,7 +435,7 @@ impl DemSolver {
             }
             for collider in colliders {
                 if let Some(contact) = contact_with(&particle, collider) {
-                    let normal_force = static_normal_force(&particle, &contact, material);
+                    let normal_force = static_normal_force(&particle, &contact, material, dt);
                     self.forces[index] =
                         add(self.forces[index], scale(contact.normal, normal_force));
                     self.contacts.push(ContactConstraint {
@@ -436,7 +443,7 @@ impl DemSolver {
                         target: ContactTarget::Static,
                         normal: contact.normal,
                         first_lever: sub(contact.point, particle.position),
-                        normal_impulse: normal_force * dt,
+                        normal_impulse: normal_force.max(0.0) * dt,
                     });
                     self.in_contact[index] = true;
                 }
@@ -456,9 +463,8 @@ impl DemSolver {
                 let inverse_effective_mass =
                     body.inverse_effective_mass_at(lever, contact.normal) + particle.mass.recip();
                 let reduced_mass = inverse_effective_mass.recip();
-                let normal_force = (material.stiffness * contact.penetration
-                    - material.normal_damping(reduced_mass) * normal_speed)
-                    .max(0.0);
+                let normal_force =
+                    material.contact_force(contact.penetration, normal_speed, reduced_mass, dt);
                 self.forces[index] = add(self.forces[index], scale(contact.normal, normal_force));
 
                 let normal_impulse = normal_force * dt;
@@ -906,6 +912,7 @@ fn particle_pair_normal_force(
     j: &Particle,
     material: &ParticleMaterial,
     reduced_mass: f32,
+    dt: f32,
 ) -> Option<(V3, f32, f32)> {
     let offset = sub(j.position, i.position);
     let combined_radius = i.radius + j.radius;
@@ -920,10 +927,8 @@ fn particle_pair_normal_force(
     let relative_velocity = sub(j.velocity, i.velocity);
     let normal_speed = dot(relative_velocity, normal);
     let cohesion_force = material.cohesion_force(i.radius.min(j.radius));
-    let normal_force = (material.stiffness * penetration
-        - material.normal_damping(reduced_mass) * normal_speed)
-        .max(0.0)
-        + cohesion_force;
+    let normal_force =
+        material.contact_force(penetration, normal_speed, reduced_mass, dt) - cohesion_force;
     Some((normal, normal_force, penetration))
 }
 
@@ -931,11 +936,10 @@ fn static_normal_force(
     particle: &Particle,
     contact: &crate::collision::SurfaceContact,
     material: &ParticleMaterial,
+    dt: f32,
 ) -> f32 {
     let normal_speed = dot(particle.velocity, contact.normal);
-    (material.stiffness * contact.penetration
-        - material.normal_damping(particle.mass) * normal_speed)
-        .max(0.0)
+    material.boundary_contact_force(contact.penetration, normal_speed, particle.mass, dt)
 }
 
 #[cfg(test)]
@@ -1012,9 +1016,9 @@ mod tests {
             "vx = {}",
             particle.velocity[0]
         );
-        // Coulomb friction predicts a stopping distance of about v^2 / (2 * mu * g) = 1.8 m.
+        // Sliding and rolling loss should stop a 3 m/s grain within about one metre.
         assert!(
-            particle.position[0] > 1.0 && particle.position[0] < 2.0,
+            particle.position[0] > 0.5 && particle.position[0] < 1.2,
             "particle stopped at an unexpected position: {:?}",
             particle.position
         );
@@ -1185,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn cohesion_adds_the_material_projected_contact_force() {
+    fn cohesion_attracts_instead_of_increasing_repulsion() {
         let first = Particle::from_material([-0.045, 0.0, 0.0], 0.05, &ParticleMaterial::default());
         let second = Particle::from_material([0.045, 0.0, 0.0], 0.05, &ParticleMaterial::default());
         let reduced_mass = first.mass * second.mass / (first.mass + second.mass);
@@ -1199,11 +1203,19 @@ mod tests {
         };
 
         let (_, force_with, _) =
-            particle_pair_normal_force(&first, &second, &coherent, reduced_mass).unwrap();
+            particle_pair_normal_force(&first, &second, &coherent, reduced_mass, 1.0 / 480.0)
+                .unwrap();
         let (_, force_without, _) =
-            particle_pair_normal_force(&first, &second, &cohesionless, reduced_mass).unwrap();
+            particle_pair_normal_force(&first, &second, &cohesionless, reduced_mass, 1.0 / 480.0)
+                .unwrap();
         let expected = coherent.cohesion_force(first.radius.min(second.radius));
-        assert!((force_with - force_without - expected).abs() < 1.0e-4);
+        assert!((force_without - force_with - expected).abs() < 1.0e-4);
+        let mut touching = second;
+        touching.position[0] = 0.054999;
+        let (_, adhesive_force, _) =
+            particle_pair_normal_force(&first, &touching, &coherent, reduced_mass, 1.0 / 480.0)
+                .unwrap();
+        assert!(adhesive_force < 0.0, "near-touching grains must attract");
         assert!(
             expected > 1.0,
             "cohesion should be measurable at this scale"
@@ -1261,6 +1273,7 @@ mod tests {
         ParticleMaterial {
             linear_drag: 0.0,
             bond_damping: 0.0,
+            cohesion: 0.0,
             bond_tensile_strength: 1.0e12,
             bond_compressive_strength: 1.0e12,
             bond_shear_strength: 1.0e12,
@@ -1415,7 +1428,7 @@ mod tests {
         );
         let mut world =
             ParticleWorld::new_with_bonds(clod.particles, clod.bonds, material, vec![ground(0.0)]);
-        for _ in 0..2_880 {
+        for _ in 0..3_840 {
             world.step(dt);
         }
         let active = world.active_bond_count();
@@ -1431,10 +1444,9 @@ mod tests {
         let diagnostics = world.diagnostics();
         let width = diagnostics.max_position[0] - diagnostics.min_position[0];
         let depth = diagnostics.max_position[2] - diagnostics.min_position[2];
-        // The 2 m drop from rest impacts harder than the old 1.2 m throw and spreads this
-        // 384-grain sample wide; still reject a runaway burst.
-        assert!(width > 0.5 && width < 13.0, "unexpected heap width {width}");
-        assert!(depth > 0.5 && depth < 13.0, "unexpected heap depth {depth}");
+        // Stronger friction and surviving bonds must keep the soil footprint compact.
+        assert!(width > 0.5 && width < 7.0, "unexpected heap width {width}");
+        assert!(depth > 0.5 && depth < 7.0, "unexpected heap depth {depth}");
         assert!(
             diagnostics.max_position[1] < 0.7,
             "heap is too tall: {}",

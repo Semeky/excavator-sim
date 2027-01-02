@@ -49,19 +49,19 @@ impl SoilMaterial {
     /// Granular loam used by the interactive demo: damp, cohesive and slightly rough.
     pub const DRY_SOIL: Self = Self {
         density: 1_600.0,
-        static_friction: 0.55,
-        dynamic_friction: 0.38,
-        restitution: 0.02,
-        cohesion: 120.0,
+        static_friction: 0.85,
+        dynamic_friction: 0.65,
+        restitution: 0.0,
+        cohesion: 600.0,
         stiffness: 36_000.0,
-        damping: 0.04,
-        rolling_resistance: 0.18,
+        damping: 0.18,
+        rolling_resistance: 0.45,
         linear_drag: 0.02,
-        bond_modulus: 2_000_000.0,
-        bond_tensile_strength: 70_000.0,
-        bond_compressive_strength: 280_000.0,
-        bond_shear_strength: 35_000.0,
-        bond_damping: 0.30,
+        bond_modulus: 1_000_000.0,
+        bond_tensile_strength: 80_000.0,
+        bond_compressive_strength: 320_000.0,
+        bond_shear_strength: 55_000.0,
+        bond_damping: 0.20,
     };
 
     /// Clean, cohesionless dry sand: lower stiffness, faster slip and little rolling loss.
@@ -148,6 +148,23 @@ impl SoilMaterial {
     /// Dashpot coefficient for a contact with the given reduced mass.
     pub fn normal_damping(&self, reduced_mass: f32) -> f32 {
         2.0 * self.damping_ratio() * (self.stiffness * reduced_mass).sqrt()
+    }
+
+    /// Backward-Euler spring/dashpot response, evaluated at the end of the contact step.
+    /// This damps the numerical rebound of stiff, densely coordinated contacts.
+    pub fn contact_force(&self, penetration: f32, speed: f32, mass: f32, dt: f32) -> f32 {
+        let c = self.normal_damping(mass);
+        let denominator = 1.0 + (c * dt + self.stiffness * dt * dt) / mass;
+        ((self.stiffness * penetration - (c + self.stiffness * dt) * speed) / denominator).max(0.0)
+    }
+
+    /// A rigid boundary is stiffer than two compliant grains in contact.
+    pub fn boundary_contact_force(&self, penetration: f32, speed: f32, mass: f32, dt: f32) -> f32 {
+        Self {
+            stiffness: self.stiffness * 2.0,
+            ..*self
+        }
+        .contact_force(penetration, speed, mass, dt)
     }
 
     /// Nominal cohesive force of two touching grains with the smaller grain radius.
@@ -291,7 +308,7 @@ mod tests {
         assert!(material.static_friction > material.dynamic_friction);
         assert!(material.cohesion > 0.0);
         assert!(material.rolling_resistance > 0.0);
-        assert!(material.damping_ratio() > material.restitution_damping_ratio());
+        assert!(material.damping_ratio() >= material.restitution_damping_ratio());
     }
 
     #[test]

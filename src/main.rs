@@ -3,6 +3,8 @@ mod app;
 mod coupling;
 mod cube;
 mod editor;
+mod excavator;
+mod excavator_renderer;
 mod hud;
 mod math;
 mod particle_renderer;

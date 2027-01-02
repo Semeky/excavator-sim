@@ -14,6 +14,7 @@
 use crate::hud::{append_rectangle, append_text, text_width, UiVertex};
 use crate::particle_view::ParticleDisplayMode;
 use simp_particles::{ParticleMaterial, SoilPreset};
+use std::time::Instant;
 
 /// Smallest number of particles the editor can request for a scene.
 pub const MIN_PARTICLE_COUNT: usize = 256;
@@ -32,7 +33,7 @@ pub const MAX_DROP_HEIGHT: f32 = 8.0;
 /// Normal increment of the drop-height control (Shift multiplies it by four).
 pub const DROP_HEIGHT_STEP: f32 = 0.25;
 /// Default gap between the lowest grain surface and the floor, in metres.
-pub const DEFAULT_DROP_HEIGHT: f32 = 2.0;
+pub const DEFAULT_DROP_HEIGHT: f32 = 0.5;
 
 // Editor-safe material ranges. They are finite and chosen so every reachable material
 // satisfies all invariants checked by `SoilMaterial::validate()`.
@@ -125,73 +126,73 @@ impl MaterialField {
             Self::Density => FieldSpec {
                 min: MIN_DENSITY,
                 max: MAX_DENSITY,
-                step: 10.0,
-                coarse_step: 100.0,
+                step: 400.0,
+                coarse_step: 1_000.0,
                 decimals: 0,
             },
             Self::StaticFriction | Self::DynamicFriction => FieldSpec {
                 min: 0.0,
                 max: MAX_FRICTION,
-                step: 0.01,
-                coarse_step: 0.1,
+                step: 0.1,
+                coarse_step: 0.4,
                 decimals: 2,
             },
             Self::Restitution | Self::Damping | Self::RollingResistance | Self::BondDamping => {
                 FieldSpec {
                     min: 0.0,
                     max: 1.0,
-                    step: 0.01,
-                    coarse_step: 0.1,
+                    step: 0.1,
+                    coarse_step: 0.4,
                     decimals: 2,
                 }
             }
             Self::Cohesion => FieldSpec {
                 min: 0.0,
                 max: MAX_COHESION,
-                step: 10.0,
-                coarse_step: 1_000.0,
+                step: 300.0,
+                coarse_step: 3_000.0,
                 decimals: 0,
             },
             Self::Stiffness => FieldSpec {
                 min: MIN_STIFFNESS,
                 max: MAX_STIFFNESS,
-                step: 1_000.0,
-                coarse_step: 10_000.0,
+                step: 10_000.0,
+                coarse_step: 40_000.0,
                 decimals: 0,
             },
             Self::LinearDrag => FieldSpec {
                 min: 0.0,
                 max: MAX_LINEAR_DRAG,
-                step: 0.01,
-                coarse_step: 0.1,
+                step: 0.1,
+                coarse_step: 0.4,
                 decimals: 2,
             },
             Self::BondModulus => FieldSpec {
                 min: 0.0,
                 max: MAX_BOND_MODULUS,
-                step: 50_000.0,
-                coarse_step: 500_000.0,
+                step: 250_000.0,
+                coarse_step: 1_000_000.0,
                 decimals: 0,
             },
             Self::BondTensileStrength => FieldSpec {
                 min: 0.0,
                 max: MAX_BOND_TENSILE,
-                step: 5_000.0,
-                coarse_step: 50_000.0,
+                step: 20_000.0,
+                coarse_step: 100_000.0,
                 decimals: 0,
             },
             Self::BondCompressiveStrength => FieldSpec {
                 min: 0.0,
                 max: MAX_BOND_COMPRESSIVE,
-                step: 10_000.0,
-                coarse_step: 100_000.0,
+                step: 80_000.0,
+                coarse_step: 320_000.0,
                 decimals: 0,
             },
             Self::BondShearStrength => FieldSpec {
                 min: 0.0,
                 max: MAX_BOND_SHEAR,
-                step: 5_000.0,
-                coarse_step: 50_000.0,
+                step: 20_000.0,
+                coarse_step: 100_000.0,
                 decimals: 0,
             },
         }
@@ -416,7 +417,11 @@ pub struct EditorState {
     display_mode: ParticleDisplayMode,
     pointer: Option<(f32, f32)>,
     scroll: f32,
+    collapsed: bool,
+    slide_from: f32,
+    slide_started: Option<Instant>,
     cpu_active: bool,
+    emission_progress: Option<(usize, usize)>,
 }
 
 impl Default for EditorState {
@@ -428,12 +433,32 @@ impl Default for EditorState {
             display_mode: ParticleDisplayMode::Soil,
             pointer: None,
             scroll: 0.0,
+            collapsed: false,
+            slide_from: 0.0,
+            slide_started: None,
             cpu_active: false,
+            emission_progress: None,
         }
     }
 }
 
 impl EditorState {
+    fn panel_offset(&self) -> f32 {
+        let target = if self.collapsed {
+            -(PANEL_X + PANEL_WIDTH)
+        } else {
+            0.0
+        };
+        let t = self
+            .slide_started
+            .map_or(1.0, |start| (start.elapsed().as_secs_f32() / 0.22).min(1.0));
+        self.slide_from + (target - self.slide_from) * t * t * (3.0 - 2.0 * t)
+    }
+
+    fn toggle_left(&self, viewport_width: f32) -> f32 {
+        (PANEL_X + PANEL_WIDTH + self.panel_offset()).clamp(0.0, (viewport_width - 28.0).max(0.0))
+    }
+
     /// Staged configuration. This is what the application passes to `ParticleDemo::cpu/gpu`
     /// when it (re)builds a scene.
     pub fn config(&self) -> SimulationConfig {
@@ -476,6 +501,9 @@ impl EditorState {
     }
 
     /// Called by the application whenever the active particle backend changes.
+    pub fn set_emission_progress(&mut self, progress: Option<(usize, usize)>) {
+        self.emission_progress = progress;
+    }
     pub fn set_cpu_active(&mut self, active: bool) {
         self.cpu_active = active;
     }
@@ -580,7 +608,20 @@ impl EditorState {
         let x = physical_x as f32 / scale;
         let y = physical_y as f32 / scale;
         self.pointer = Some((x, y));
-        let Some(control) = layout.hit(x, y) else {
+        let left = self.toggle_left(layout.viewport_width);
+        if x >= left && x <= left + 28.0 && (PANEL_TOP..=PANEL_TOP + 40.0).contains(&y) {
+            self.slide_from = self.panel_offset();
+            self.collapsed = !self.collapsed;
+            self.slide_started = Some(Instant::now());
+            return EditorOutcome {
+                changed: true,
+                restart_requested: false,
+            };
+        }
+        if self.collapsed {
+            return EditorOutcome::default();
+        }
+        let Some(control) = layout.hit(x - self.panel_offset(), y) else {
             return EditorOutcome::default();
         };
         let before_config = self.desired;
@@ -633,7 +674,7 @@ impl EditorState {
         let scale = layout.logical_scale;
         let x = physical_x as f32 / scale;
         let y = physical_y as f32 / scale;
-        if !layout.pointer_over_panel(x, y) {
+        if self.collapsed || !layout.pointer_over_panel(x - self.panel_offset(), y) {
             return false;
         }
         let max_scroll = layout.max_scroll();
@@ -651,6 +692,76 @@ impl EditorState {
     /// Positions are derived from physical pixels (`width`, `height`) and the DPI scale; all
     /// colors are already linear because the HUD pipeline is an sRGB target without blending.
     pub fn vertices(&self, width: u32, height: u32, scale_factor: f64) -> Vec<UiVertex> {
+        if width == 0 || height == 0 {
+            return Vec::new();
+        }
+        let scale = logical_scale(scale_factor);
+        let offset = self.panel_offset();
+        let mut vertices = if offset <= -(PANEL_X + PANEL_WIDTH) {
+            Vec::new()
+        } else {
+            self.panel_vertices(width, height, scale_factor)
+        };
+        for vertex in &mut vertices {
+            vertex.position[0] += 2.0 * offset * scale / width as f32;
+        }
+        let left = self.toggle_left(width as f32 / scale);
+        let palette = Palette::new();
+        let hovered = self.pointer.is_some_and(|(x, y)| {
+            x >= left && x <= left + 28.0 && (PANEL_TOP..=PANEL_TOP + 40.0).contains(&y)
+        });
+        draw_rect(
+            &mut vertices,
+            left,
+            PANEL_TOP,
+            left + 28.0,
+            PANEL_TOP + 40.0,
+            scale,
+            width as f32,
+            height as f32,
+            palette.button_border,
+        );
+        draw_rect(
+            &mut vertices,
+            left + 1.0,
+            PANEL_TOP + 1.0,
+            left + 27.0,
+            PANEL_TOP + 39.0,
+            scale,
+            width as f32,
+            height as f32,
+            if hovered {
+                palette.button_hover
+            } else {
+                palette.button
+            },
+        );
+        // Draw a chevron without depending on the bitmap font's character set.
+        for row in 0..7 {
+            let distance = (row as f32 - 3.0).abs();
+            let x = left
+                + if self.collapsed {
+                    16.0 - distance * 2.0
+                } else {
+                    10.0 + distance * 2.0
+                };
+            let y = PANEL_TOP + 13.0 + row as f32 * 2.0;
+            draw_rect(
+                &mut vertices,
+                x,
+                y,
+                x + 3.0,
+                y + 2.0,
+                scale,
+                width as f32,
+                height as f32,
+                palette.button_text,
+            );
+        }
+        vertices
+    }
+
+    fn panel_vertices(&self, width: u32, height: u32, scale_factor: f64) -> Vec<UiVertex> {
         if width == 0 || height == 0 {
             return Vec::new();
         }
@@ -909,7 +1020,13 @@ impl EditorState {
                 ROW_HEIGHT,
                 RowKind::LabelValue {
                     label: "PARTICLES",
-                    value: format!("{} GRAINS", self.desired.particle_count),
+                    value: self
+                        .emission_progress
+                        .filter(|_| self.desired.particle_count == self.applied.particle_count)
+                        .map_or_else(
+                            || format!("{} GRAINS", self.desired.particle_count),
+                            |(active, total)| format!("{active}/{total}"),
+                        ),
                     buttons,
                 },
             );
@@ -1084,7 +1201,7 @@ impl EditorState {
             &mut y,
             16.0,
             RowKind::Text {
-                text: "F1 CUBES  F2 CPU  F3 GPU | ESC QUIT".to_owned(),
+                text: "C CAB/FOLLOW | ARROWS CAMERA".to_owned(),
                 role: TextRole::Hint,
             },
         );
@@ -1113,7 +1230,7 @@ const PANEL_WIDTH: f32 = 476.0;
 const PANEL_PADDING_X: f32 = 12.0;
 const PANEL_PADDING_TOP: f32 = 10.0;
 const PANEL_PADDING_BOTTOM: f32 = 10.0;
-const PANEL_BOTTOM_MARGIN: f32 = 8.0;
+const PANEL_BOTTOM_MARGIN: f32 = 105.0;
 const CONTENT_LEFT: f32 = PANEL_X + PANEL_PADDING_X;
 const CONTENT_RIGHT: f32 = PANEL_X + PANEL_WIDTH - PANEL_PADDING_X;
 const CONTENT_WIDTH: f32 = CONTENT_RIGHT - CONTENT_LEFT;
@@ -1673,9 +1790,9 @@ mod tests {
         assert_eq!(config.particle_count, 2_048);
         assert_eq!(config.particle_count, DEFAULT_PARTICLE_COUNT);
         assert_eq!(config.material, ParticleMaterial::DRY_SOIL);
-        assert_eq!(config.drop_height, 2.0);
+        assert_eq!(config.drop_height, 0.5);
         assert_eq!(state.particle_count(), 2_048);
-        assert_eq!(state.drop_height(), 2.0);
+        assert_eq!(state.drop_height(), 0.5);
         assert_eq!(state.applied_config(), config);
         assert!(!state.is_dirty());
         assert!(!state.cpu_active());
@@ -1877,22 +1994,22 @@ mod tests {
         assert_eq!(MaterialField::Density.format_value(&material), "1600 KG/M3");
         assert_eq!(
             MaterialField::StaticFriction.format_value(&material),
-            "0.55"
+            "0.85"
         );
         assert_eq!(
             MaterialField::DynamicFriction.format_value(&material),
-            "0.38"
+            "0.65"
         );
-        assert_eq!(MaterialField::Restitution.format_value(&material), "0.02");
-        assert_eq!(MaterialField::Cohesion.format_value(&material), "120 PA");
+        assert_eq!(MaterialField::Restitution.format_value(&material), "0.00");
+        assert_eq!(MaterialField::Cohesion.format_value(&material), "600 PA");
         assert_eq!(
             MaterialField::Stiffness.format_value(&material),
             "36000 N/M"
         );
-        assert_eq!(MaterialField::Damping.format_value(&material), "0.04");
+        assert_eq!(MaterialField::Damping.format_value(&material), "0.18");
         assert_eq!(
             MaterialField::RollingResistance.format_value(&material),
-            "0.18"
+            "0.45"
         );
         assert_eq!(
             MaterialField::LinearDrag.format_value(&material),
@@ -1900,21 +2017,21 @@ mod tests {
         );
         assert_eq!(
             MaterialField::BondModulus.format_value(&material),
-            "2.00 MPA"
+            "1.00 MPA"
         );
         assert_eq!(
             MaterialField::BondTensileStrength.format_value(&material),
-            "70.0 KPA"
+            "80.0 KPA"
         );
         assert_eq!(
             MaterialField::BondCompressiveStrength.format_value(&material),
-            "280.0 KPA"
+            "320.0 KPA"
         );
         assert_eq!(
             MaterialField::BondShearStrength.format_value(&material),
-            "35.0 KPA"
+            "55.0 KPA"
         );
-        assert_eq!(MaterialField::BondDamping.format_value(&material), "0.30");
+        assert_eq!(MaterialField::BondDamping.format_value(&material), "0.20");
     }
 
     #[test]
@@ -1982,14 +2099,14 @@ mod tests {
         for _ in 0..10 {
             state.adjust_material(MaterialField::StaticFriction, 1, true);
         }
-        assert!((state.config().material.static_friction - 1.0).abs() < 1.0e-5);
+        assert!((state.config().material.static_friction - MAX_FRICTION).abs() < 1.0e-5);
         for _ in 0..500 {
             state.adjust_material(MaterialField::DynamicFriction, 1, false);
             let material = state.config().material;
             assert!(material.dynamic_friction <= material.static_friction);
             assert!(state.config().is_valid());
         }
-        assert!((state.config().material.dynamic_friction - 1.0).abs() < 1.0e-5);
+        assert!((state.config().material.dynamic_friction - MAX_FRICTION).abs() < 1.0e-5);
         state.config().material.validate();
     }
 
@@ -2004,7 +2121,7 @@ mod tests {
 
         // Modulus alone does not form bonds while tensile strength is still zero.
         state.adjust_material(MaterialField::BondModulus, 1, true);
-        assert_eq!(state.config().material.bond_modulus, 500_000.0);
+        assert_eq!(state.config().material.bond_modulus, 1_000_000.0);
         assert!(!state.config().material.forms_bonds());
         assert!(state.config().is_valid());
         state.adjust_material(MaterialField::BondModulus, -1, true);
@@ -2012,7 +2129,7 @@ mod tests {
 
         // Tensile strength alone does not form bonds while the modulus is zero.
         state.adjust_material(MaterialField::BondTensileStrength, 1, true);
-        assert_eq!(state.config().material.bond_tensile_strength, 50_000.0);
+        assert_eq!(state.config().material.bond_tensile_strength, 100_000.0);
         assert!(!state.config().material.forms_bonds());
         assert_eq!(state.config().material.bond_compressive_strength, 0.0);
         assert!(state.config().is_valid());
@@ -2083,7 +2200,10 @@ mod tests {
         assert!(state.is_dirty());
         let wet_before = SoilPreset::WetSand.material();
         state.adjust_material(MaterialField::Cohesion, 1, false);
-        assert_eq!(state.config().material.cohesion, wet_before.cohesion + 10.0);
+        assert_eq!(
+            state.config().material.cohesion,
+            wet_before.cohesion + 300.0
+        );
         assert_eq!(state.preset(), SoilPreset::WetSand);
         assert_eq!(
             state.applied_config().material,
@@ -2118,11 +2238,11 @@ mod tests {
         assert_eq!(state.particle_count(), MIN_PARTICLE_COUNT);
 
         state.adjust_drop_height(1, false);
-        assert!((state.drop_height() - 2.25).abs() < 1.0e-6);
+        assert!((state.drop_height() - 0.75).abs() < 1.0e-6);
         state.adjust_drop_height(1, true);
-        assert!((state.drop_height() - 3.25).abs() < 1.0e-6);
+        assert!((state.drop_height() - 1.75).abs() < 1.0e-6);
         state.adjust_drop_height(0, false);
-        assert!((state.drop_height() - 3.25).abs() < 1.0e-6);
+        assert!((state.drop_height() - 1.75).abs() < 1.0e-6);
         for _ in 0..100 {
             state.adjust_drop_height(1, true);
         }
@@ -2203,10 +2323,10 @@ mod tests {
         let before = state.config().material.density;
         let outcome = click_control(&mut state, parameter(MaterialField::Density, 1), true);
         assert!(outcome.changed);
-        assert_eq!(state.config().material.density, before + 100.0);
+        assert_eq!(state.config().material.density, before + 1_000.0);
         let outcome = click_control(&mut state, parameter(MaterialField::Density, -1), false);
         assert!(outcome.changed);
-        assert_eq!(state.config().material.density, before + 90.0);
+        assert_eq!(state.config().material.density, before + 600.0);
         state.config().material.validate();
 
         let drop_before = state.drop_height();
@@ -2232,7 +2352,7 @@ mod tests {
         assert_eq!(state.particle_count(), 2_304);
         let outcome = click_control(&mut state, Control::DropHeight { direction: 1 }, false);
         assert!(outcome.changed);
-        assert!((state.drop_height() - 2.25).abs() < 1.0e-6);
+        assert!((state.drop_height() - 0.75).abs() < 1.0e-6);
         let outcome = click_control(
             &mut state,
             Control::DisplayMode(ParticleDisplayMode::Spheres),
@@ -2301,7 +2421,7 @@ mod tests {
         let before = state.config().material.density;
         let outcome = state.click(lx as f64 * 1.5, ly as f64 * 1.5, 1_920, 1_080, 1.5, false);
         assert!(outcome.changed);
-        assert_eq!(state.config().material.density, before + 10.0);
+        assert_eq!(state.config().material.density, before + 400.0);
 
         // Pointer hover is stored in the same logical coordinates.
         state.pointer_left();
@@ -2443,7 +2563,7 @@ mod tests {
         let before = state.config().material.bond_damping;
         let outcome = state.click(x as f64, y as f64, width, height, 1.0, false);
         assert!(outcome.changed);
-        assert!((state.config().material.bond_damping - (before + 0.01)).abs() < 1.0e-4);
+        assert!((state.config().material.bond_damping - (before + 0.1)).abs() < 1.0e-4);
 
         // Scroll just far enough to clip the count row at the top. Its + button still overlaps
         // the visible panel area, but a clipped row must be neither drawn nor interactive.

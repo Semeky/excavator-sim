@@ -67,18 +67,8 @@ fn sample_soil_height(vertex: vec2<u32>) -> f32 {
 
 @vertex
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
-    let quad = vertex_index / 6u;
-    let corner = vertex_index % 6u;
-    let cell = vec2<u32>(quad % SOIL_GRID_SIZE, quad / SOIL_GRID_SIZE);
-    var local = vec2<u32>(0, 0);
-    if (corner == 1u || corner == 4u) {
-        local = vec2<u32>(0, 1);
-    } else if (corner == 2u || corner == 3u) {
-        local = vec2<u32>(1, 0);
-    } else if (corner == 5u) {
-        local = vec2<u32>(1, 1);
-    }
-    let vertex = cell + local;
+    let side = SOIL_GRID_SIZE + 1u;
+    let vertex = vec2<u32>(vertex_index % side, vertex_index / side);
     let xz = (vec2<f32>(vertex) - vec2<f32>(f32(SOIL_GRID_SIZE) * 0.5))
         * SOIL_CELL_SIZE;
     let height = sample_soil_height(vertex);
@@ -192,7 +182,7 @@ fn geometry_schlick_ggx(n_dot_x: f32, roughness: f32) -> f32 {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    let material = frame.materials[1];
+    let material = frame.materials[u32(frame.counts.w)];
     // Recover the rendered terrain normal from derivatives of the heightfield surface.
     // This avoids four extra height-buffer reads for every vertex at the skin boundary.
     var geometric_normal = normalize(cross(
@@ -215,7 +205,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     albedo *= mix(0.64, 1.0, crevice);
     albedo = mix(albedo, material.dust.rgb, 0.16 * smoothstep(0.62, 0.95, detail));
 
-    let roughness = clamp(0.87 + (relief - 0.5) * 0.16, 0.08, 1.0);
+    let roughness = clamp(material.pbr.x + (relief - 0.5) * material.pbr.z, 0.08, 1.0);
     let n_dot_l = max(dot(normal, light_direction), 0.0);
     let n_dot_v = max(dot(normal, view_direction), 1.0e-4);
     let n_dot_h = clamp(dot(normal, half_direction), 0.0, 1.0);

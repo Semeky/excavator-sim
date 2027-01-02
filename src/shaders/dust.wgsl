@@ -77,20 +77,9 @@ fn mix32(value: u32) -> u32 {
     return mixed;
 }
 
-// Keep in sync with material_for_particle in particle_visuals.rs. Dust can then pick the
-// same tint without adding another storage buffer to the emission compute stage.
-fn material_for_index(index: u32) -> u32 {
-    let roll = mix32(index ^ 0xa5a55a5au) >> 8u;
-    if (roll < 4026532u) {
-        return 0u;
-    }
-    if (roll < 11408507u) {
-        return 1u;
-    }
-    if (roll < 15267266u) {
-        return 2u;
-    }
-    return 3u;
+// The editor-selected material is shared by grains, dust, crumbs and the soil surface.
+fn material_for_index(_index: u32) -> u32 {
+    return u32(frame.counts.w);
 }
 
 fn random_unit(value: u32) -> f32 {

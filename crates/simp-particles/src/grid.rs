@@ -61,6 +61,11 @@ impl SpatialGrid {
             self.cells.resize(particle_count, [0; 3]);
         }
 
+        let required = particle_count.saturating_mul(4).max(64).next_power_of_two();
+        if required > self.heads.len() {
+            self.heads.resize(required, -1);
+            self.table_mask = required - 1;
+        }
         self.heads.fill(-1);
         for (index, particle) in particles.iter().enumerate() {
             let cell = self.cell_coords(particle.position);

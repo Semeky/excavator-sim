@@ -66,13 +66,14 @@ struct HybridParams {
     // z = mean speed below which a compacting clod near the floor becomes soil (m/s),
     // w = height above the floor within which that slow clod becomes soil (m).
     clods: vec4<f32>,
-    // x = hash table size (power of two), y = hash mask, z = seed salt, w reserved.
+    // x = hash table size (power of two), y = hash mask, z = seed salt, w = reversible soil.
     hash: vec4<u32>,
     // x = crumb capacity, y = maximum crumb emissions per frame,
     // z = impact speed threshold (m/s), w = emission probability gain.
     crumbs: vec4<f32>,
     // x = gravity, y = drag, z = floor restitution, w = floor friction.
     crumb_dynamics: vec4<f32>,
+    barriers: array<array<vec4<f32>, 3>, 8>,
 }
 
 struct HybridNode {
@@ -95,6 +96,7 @@ struct ClodInstance {
     axis_z: vec4<f32>,
     // x appearance seed, y material index, z member count, w active flag.
     identity: vec4<u32>,
+    anchor: vec4<f32>,
 }
 
 struct DrawIndirect {
@@ -143,12 +145,13 @@ const INVALID: u32 = 0xffffffffu;
 const FLAG_DENSE: u32 = 1u;
 const FLAG_SEED: u32 = 2u;
 const FLAG_CLOD_MEMBER: u32 = 4u;
+const FLAG_STEEL_SUPPORTED: u32 = 8u;
 // A hash bucket never contains more than a handful of grains at the demo radius. The cap
 // only protects against degenerate inputs (for example every grain at one position).
 const MAX_CHAIN_STEPS: u32 = 96u;
-// Conservative world-space radius of the billboard quad in grain radii. Must be at least the
-// largest half size produced by `billboard_point` in hybrid_billboard.wgsl.
-const BILLBOARD_BOUND_RADII: f32 = 2.4;
+// Conservative bound of the solid sparse grain in particle radii.
+// Must enclose the deformed geometry in hybrid_billboard.wgsl.
+const BILLBOARD_BOUND_RADII: f32 = 1.0;
 
 fn mix32(value: u32) -> u32 {
     var mixed = value;
@@ -164,19 +167,9 @@ fn random_unit(value: u32) -> f32 {
     return f32(mix32(value) >> 8u) / 16777216.0;
 }
 
-// Must match `material_for_particle` in particle_visuals.rs and `dust.wgsl`.
-fn material_for_index(index: u32) -> u32 {
-    let roll = mix32(index ^ 0xa5a55a5au) >> 8u;
-    if (roll < 4026532u) {
-        return 0u;
-    }
-    if (roll < 11408507u) {
-        return 1u;
-    }
-    if (roll < 15267266u) {
-        return 2u;
-    }
-    return 3u;
+// Use the same editor-selected material as grains, dust and the soil surface.
+fn material_for_index(_index: u32) -> u32 {
+    return u32(frame.counts.w);
 }
 
 fn cell_hash(cell: vec3<i32>, mask: u32) -> u32 {
@@ -188,6 +181,22 @@ fn cell_hash(cell: vec3<i32>, mask: u32) -> u32 {
 
 fn is_seed_index(index: u32, salt: u32) -> bool {
     return random_unit(index ^ salt) < params.grid.w;
+}
+
+fn nearby_steel(point: vec3<f32>, reach: f32) -> u32 {
+    var mask = 0u;
+    for (var b = 0u; b < 8u; b += 1u) {
+        if (soil_barrier_near(point, reach, params.barriers[b])) { mask |= 1u << b; }
+    }
+    return mask;
+}
+
+fn steel_between(start: vec3<f32>, end: vec3<f32>, mask: u32) -> bool {
+    if (mask == 0u) { return false; }
+    for (var b = 0u; b < 8u; b += 1u) {
+        if ((mask & (1u << b)) != 0u && soil_barrier_hit(start, end, params.barriers[b]).w <= 1.0) { return true; }
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -222,6 +231,12 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if (index >= count) {
         return;
     }
+    // Gravel remains discrete stones; soil uses the same hybrid in every scene.
+    if (u32(frame.counts.w) == 2u) {
+        let appearance = appearances[index];
+        hybrid_nodes[index] = HybridNode(INVALID, 0u, 0u, appearance.seed, appearance.material, 0u);
+        return;
+    }
     let particle = particles[index];
     let own_cell = vec3<i32>(floor(particle.position * params.grid.y));
     let inv_cell = params.grid.y;
@@ -233,6 +248,7 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let salt = params.hash.z;
     let seed = is_seed_index(index, salt);
     let previous_node = hybrid_nodes[index];
+    let steel_mask = nearby_steel(particle.position, max(params.grid.x, params.grid.z));
 
     var density = 0u;
     var best_seed = INVALID;
@@ -260,6 +276,11 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
                     if (all(other_cell == cell)) {
                         let offset = other_position - particle.position;
                         let distance_sq = dot(offset, offset);
+                        // Physical neighbours on the other side of steel cannot share a
+                        // visual clod or contribute to this side's apparent density.
+                        if (other != index && (distance_sq <= density_radius_sq
+                            || (distance_sq < best_distance_sq && is_seed_index(other, salt)))
+                            && steel_between(particle.position, other_position, steel_mask)) { continue; }
                         if (other != index && distance_sq <= density_radius_sq) {
                             density = density + 1u;
                         }
@@ -295,7 +316,15 @@ fn classify_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
         // Seed indices are stable for a given classification pass, so a clod remembers that
         // it has already been airborne (and, later, that it has become soil).
         landing_state = previous_node.reserved;
+        if (params.hash.w != 0u) {
+            // A bucket can lift a previously landed group; recompute its soil bit this frame.
+            landing_state = landing_state & 2u;
+        }
     }
+    // Only the ground projection is blocked; retain the normal volumetric soil renderer.
+    let floor_point = vec3<f32>(particle.position.x, 0.0, particle.position.z);
+    let supported_by_steel = steel_between(particle.position, floor_point, 255u);
+    flags = flags | select(0u, FLAG_STEEL_SUPPORTED, supported_by_steel);
     hybrid_nodes[index] = HybridNode(
         cluster,
         density,
@@ -377,6 +406,7 @@ fn inactive_clod() -> ClodInstance {
         vec4<f32>(0.0),
         vec4<f32>(0.0),
         vec4<u32>(0u),
+        vec4<f32>(0.0),
     );
 }
 
@@ -393,6 +423,11 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
         return;
     }
 
+    // Landed seeds stay soil until reset; no centroid/covariance fit is needed again.
+    if ((node.reserved & 1u) != 0u && params.hash.w == 0u) {
+        clod_instances[index] = inactive_clod();
+        return;
+    }
     let grain = particles[index];
     let own_cell = vec3<i32>(floor(grain.position * params.grid.y));
     let inv_cell = params.grid.y;
@@ -405,6 +440,7 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
     var sum = vec3<f32>(0.0);
     var sum_speed = 0.0;
     var lowest_surface = 1.0e9;
+    var steel_supported = false;
     for (var dz = -1; dz <= 1; dz = dz + 1) {
         for (var dy = -1; dy <= 1; dy = dy + 1) {
             for (var dx = -1; dx <= 1; dx = dx + 1) {
@@ -428,6 +464,7 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
                     if (all(other_cell == cell)) {
                         member_count = member_count + 1u;
                         sum = sum + other_position;
+                        steel_supported = steel_supported || (hybrid_nodes[other].flags & FLAG_STEEL_SUPPORTED) != 0u;
                         sum_speed = sum_speed + length(other_particle.velocity);
                         lowest_surface = min(
                             lowest_surface,
@@ -458,7 +495,13 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let resting_near_floor = seen_fast
         && mean_speed <= land_speed
         && lowest_surface <= land_depth;
-    let landed = (previous_state & 1u) != 0u || touching_floor || resting_near_floor;
+    let reversible = params.hash.w != 0u;
+    let resting_soil = mean_speed <= land_speed && lowest_surface <= land_depth;
+    let landed = !steel_supported && select(
+        (previous_state & 1u) != 0u || touching_floor || resting_near_floor,
+        touching_floor || resting_soil,
+        reversible,
+    );
     hybrid_nodes[index].reserved = select(0u, 1u, landed) | select(0u, 2u, seen_fast);
     if (landed) {
         clod_instances[index] = inactive_clod();
@@ -565,6 +608,8 @@ fn fit_clods(@builtin(global_invocation_id) invocation: vec3<u32>) {
         vec4<f32>(basis.y, half_extents.y),
         vec4<f32>(basis.z, half_extents.z),
         vec4<u32>(node.seed, node.material, member_count, 1u),
+        vec4<f32>(grain.position, bitcast<f32>(nearby_steel(grain.position,
+            distance(grain.position, center) + length(half_extents) * 1.2))),
     );
 }
 

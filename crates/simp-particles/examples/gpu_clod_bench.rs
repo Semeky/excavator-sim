@@ -67,8 +67,11 @@ fn main() {
         info.backend
     );
     let started = Instant::now();
-    for step in 1..=steps {
-        world.step(DEFAULT_STEP_SECONDS);
+    let mut step = 0;
+    while step < steps {
+        let batch = 8.min(steps - step).min(report_every - step % report_every);
+        world.step_many(DEFAULT_STEP_SECONDS, batch);
+        step += batch;
         if step % report_every == 0 || step == steps {
             let states = world.read_particles();
             let asleep = world.sleeping_count();

@@ -10,7 +10,7 @@ use crate::math::{Mat4, Vec3};
 use crate::particle_view::ParticleDisplayMode;
 use crate::particle_visuals::{
     appearance_for_particle, particle_materials_gpu, ParticleAppearance, ParticleLodSettings,
-    ParticleMaterialGpu, CRUMB_CAPACITY, DEFAULT_PARTICLE_LOD, DUST_CAPACITY,
+    ParticleMaterialGpu, ParticleVisualPreset, CRUMB_CAPACITY, DEFAULT_PARTICLE_LOD, DUST_CAPACITY,
     MAX_CRUMB_EMISSIONS_PER_FRAME, MAX_DUST_EMISSIONS_PER_FRAME, PARTICLE_BUCKET_COUNT,
     PARTICLE_LOD_COUNT, PARTICLE_MATERIAL_COUNT, PARTICLE_MESH_FAMILY_COUNT,
 };
@@ -26,7 +26,7 @@ use std::time::Instant;
 use wgpu::util::{DeviceExt, DrawIndexedIndirectArgs};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const SHADOW_MAP_SIZE: u32 = 2_048;
+const SHADOW_MAP_SIZE: u32 = 1_024;
 const SHADOW_HALF_EXTENT: f32 = 6.5;
 const SHADOW_TARGET_Y: f32 = 1.55;
 const SHADOW_DISTANCE: f32 = 20.0;
@@ -73,7 +73,7 @@ const SOIL_SURFACE_SETTLE_SECONDS: f32 = 0.20;
 /// abandoned columns retreat, which lets a collapsing heap stay connected between frames.
 const SOIL_SURFACE_RISE_RATE: f32 = 8.0;
 const SOIL_SURFACE_FALL_RATE: f32 = 2.5;
-const SOIL_SURFACE_VERTEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE * 6;
+const SOIL_SURFACE_INDEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID_SIZE * 6;
 
 fn soil_surface_ready(effect_time: f32) -> bool {
     effect_time >= SOIL_SURFACE_SETTLE_SECONDS
@@ -113,8 +113,8 @@ const CRUMB_DRAG: f32 = 0.9;
 const CRUMB_RESTITUTION: f32 = 0.32;
 const CRUMB_FLOOR_FRICTION: f32 = 0.28;
 const CRUMB_VERTEX_COUNT: u32 = 24;
-/// Non-indexed billboard quad: two triangles, six vertices generated in the vertex shader.
-const BILLBOARD_VERTEX_COUNT: u32 = 6;
+/// Sparse grains reuse the coarsest indexed rock mesh (20 triangles).
+const SPARSE_GRAIN_MESH: usize = PARTICLE_BUCKET_COUNT - 1;
 
 /// One LOD level is a pair of smooth-sphere segments; level 0 is the full mesh.
 const SPHERE_LOD_SEGMENTS: [(u32, u32); PARTICLE_LOD_COUNT] = [(20, 10), (12, 6), (8, 4)];
@@ -134,6 +134,7 @@ struct ParticleFrameUniform {
     light_color: [f32; 4],
     viewport: [f32; 4],
     lod: [f32; 4],
+    /// Grain count, dust emission budget, dust capacity, selected visual material.
     counts: [f32; 4],
     projection: [f32; 4],
     materials: [ParticleMaterialGpu; PARTICLE_MATERIAL_COUNT],
@@ -145,11 +146,11 @@ struct ParticleFrameUniform {
 struct SoilSurfaceParams {
     grid: [f32; 4],
     surface: [f32; 4],
-    /// x = frame delta seconds, y = rise rate, z = retreat rate, w reserved.
+    /// x = frame delta seconds, y = rise rate, z = retreat rate, w = reversible soil.
     motion: [f32; 4],
 }
 
-/// Hybrid classification and debris parameters shared with `hybrid_compute.wgsl` (80 bytes).
+/// Hybrid classification and debris parameters shared with `hybrid_compute.wgsl` (464 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct HybridParamsGpu {
@@ -159,13 +160,14 @@ struct HybridParamsGpu {
     /// x = minimum dense neighbours, y = clod padding in grain radii, z = landing speed,
     /// w = landing height above the floor.
     clods: [f32; 4],
-    /// x = hash table size, y = hash mask, z = seed salt, w reserved.
+    /// x = hash table size, y = hash mask, z = seed salt, w = reversible landing.
     hash: [u32; 4],
     /// x = crumb capacity, y = maximum emissions per frame, z = impact threshold,
     /// w = emission probability gain.
     crumbs: [f32; 4],
     /// x = gravity, y = drag, z = floor restitution, w = floor friction.
     crumb_dynamics: [f32; 4],
+    barriers: [[[f32; 4]; 3]; 8],
 }
 
 /// Per-grain classification result written by `classify_particles` (24 bytes).
@@ -184,7 +186,7 @@ struct HybridNodeGpu {
     reserved: u32,
 }
 
-/// One fitted clod ellipsoid per dense seed grain (80 bytes), also checked by GPU tests.
+/// One fitted clod ellipsoid per dense seed grain (96 bytes), also checked by GPU tests.
 #[allow(dead_code)]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -194,6 +196,7 @@ struct ClodInstanceGpu {
     axis_y: [f32; 4],
     axis_z: [f32; 4],
     identity: [u32; 4],
+    anchor: [f32; 4],
 }
 
 /// One renderer-owned impact crumb (80 bytes), also checked by GPU tests.
@@ -218,9 +221,9 @@ const _: () = {
     assert!(std::mem::size_of::<DrawIndexedIndirectArgs>() == 20);
     assert!(std::mem::size_of::<DustParticleGpu>() == 64);
     assert!(std::mem::size_of::<SoilSurfaceParams>() == 48);
-    assert!(std::mem::size_of::<HybridParamsGpu>() == 80);
+    assert!(std::mem::size_of::<HybridParamsGpu>() == 464);
     assert!(std::mem::size_of::<HybridNodeGpu>() == 24);
-    assert!(std::mem::size_of::<ClodInstanceGpu>() == 80);
+    assert!(std::mem::size_of::<ClodInstanceGpu>() == 96);
     assert!(std::mem::size_of::<CrumbGpu>() == 80);
     assert!(std::mem::offset_of!(HybridParamsGpu, hash) == 32);
     assert!(std::mem::offset_of!(HybridParamsGpu, crumbs) == 48);
@@ -274,6 +277,7 @@ pub struct ParticleGpuRenderer {
 
     particle_pipeline: wgpu::RenderPipeline,
     ground_pipeline: wgpu::RenderPipeline,
+    soil_surface_index_buffer: wgpu::Buffer,
     soil_surface_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     dust_pipeline: wgpu::RenderPipeline,
@@ -309,6 +313,7 @@ pub struct ParticleGpuRenderer {
     bucket_instance_capacity: usize,
     appearance_buffer: wgpu::Buffer,
     appearance_capacity: usize,
+    visual_preset: ParticleVisualPreset,
     cpu_particle_buffer: wgpu::Buffer,
     cpu_particle_capacity: usize,
 
@@ -339,9 +344,35 @@ pub struct ParticleGpuRenderer {
     frame_counter: u32,
     effect_time: f32,
     last_effect_instant: Option<Instant>,
+    camera_override: Option<(Vec3, Vec3)>,
+    excavatable_soil: bool,
+    soil_barriers: [[[f32; 4]; 3]; 8],
 }
 
 impl ParticleGpuRenderer {
+    pub fn set_camera(&mut self, camera: Option<(Vec3, Vec3)>) {
+        self.camera_override = camera;
+    }
+
+    pub fn set_soil_barriers(&mut self, machine: Option<&crate::excavator::Excavator>) {
+        self.soil_barriers = [[[0.0; 4]; 3]; 8];
+        if let Some(machine) = machine {
+            for (out, (pose, half)) in self.soil_barriers.iter_mut().zip(machine.contact_boxes()) {
+                let c = pose.translation;
+                let q = pose.rotation;
+                *out = [
+                    [c.x, c.y, c.z, half.length()],
+                    [half.x, half.y, half.z, 0.0],
+                    [q.x, q.y, q.z, q.w],
+                ];
+            }
+        }
+    }
+
+    pub fn set_excavatable_soil(&mut self, enabled: bool) {
+        self.excavatable_soil = enabled;
+    }
+
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -349,6 +380,21 @@ impl ParticleGpuRenderer {
     ) -> Self {
         let device = device.clone();
         let queue = queue.clone();
+        // Shared grid vertices: the post-transform cache avoids six height samples per cell.
+        let mut surface_indices = Vec::<u16>::with_capacity(SOIL_SURFACE_INDEX_COUNT as usize);
+        for z in 0..SOIL_SURFACE_GRID_SIZE {
+            for x in 0..SOIL_SURFACE_GRID_SIZE {
+                let a = (z * (SOIL_SURFACE_GRID_SIZE + 1) + x) as u16;
+                let b = a + (SOIL_SURFACE_GRID_SIZE + 1) as u16;
+                surface_indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        let soil_surface_index_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Shared soil heightfield indices"),
+                contents: bytemuck::cast_slice(&surface_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
         let gpu_materials = particle_materials_gpu();
         let lod_settings = DEFAULT_PARTICLE_LOD;
         lod_settings.validate();
@@ -381,19 +427,38 @@ impl ParticleGpuRenderer {
             device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Visual soil-surface splat shader"),
                 source: wgpu::ShaderSource::Wgsl(
-                    include_str!("shaders/soil_surface_compute.wgsl").into(),
+                    [
+                        include_str!("shaders/soil_barrier.wgsl"),
+                        include_str!("shaders/soil_surface_compute.wgsl"),
+                    ]
+                    .concat()
+                    .into(),
                 ),
             });
         let hybrid_compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Hybrid soil classification and crumb compute shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hybrid_compute.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [
+                    include_str!("shaders/soil_barrier.wgsl"),
+                    include_str!("shaders/hybrid_compute.wgsl"),
+                ]
+                .concat()
+                .into(),
+            ),
         });
         let hybrid_clod_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Hybrid volumetric soil clod shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hybrid_clod.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [
+                    include_str!("shaders/soil_barrier.wgsl"),
+                    include_str!("shaders/hybrid_clod.wgsl"),
+                ]
+                .concat()
+                .into(),
+            ),
         });
         let hybrid_billboard_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Hybrid sparse grain billboard shader"),
+            label: Some("Hybrid sparse 3D grain shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/hybrid_billboard.wgsl").into()),
         });
         let hybrid_crumb_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -404,11 +469,18 @@ impl ParticleGpuRenderer {
         let frame_layout = bind_group_layout(
             &device,
             "Particle frame layout",
-            &[uniform_entry(
-                0,
-                wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
-                size_of::<ParticleFrameUniform>() as u64,
-            )],
+            &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                    size_of::<ParticleFrameUniform>() as u64,
+                ),
+                uniform_entry(
+                    1,
+                    wgpu::ShaderStages::VERTEX,
+                    size_of::<HybridParamsGpu>() as u64,
+                ),
+            ],
         );
         let particle_layout = bind_group_layout(
             &device,
@@ -464,11 +536,18 @@ impl ParticleGpuRenderer {
         let soil_surface_params_layout = bind_group_layout(
             &device,
             "Soil surface params layout",
-            &[uniform_entry(
-                0,
-                wgpu::ShaderStages::COMPUTE,
-                size_of::<SoilSurfaceParams>() as u64,
-            )],
+            &[
+                uniform_entry(
+                    0,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of::<SoilSurfaceParams>() as u64,
+                ),
+                uniform_entry(
+                    1,
+                    wgpu::ShaderStages::COMPUTE,
+                    size_of::<HybridParamsGpu>() as u64,
+                ),
+            ],
         );
         let soil_surface_compute_storage_layout = bind_group_layout(
             &device,
@@ -843,15 +922,15 @@ impl ParticleGpuRenderer {
             cache: None,
         });
         let billboard_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Hybrid sparse grain billboard pipeline"),
+            label: Some("Hybrid sparse 3D grain pipeline"),
             layout: Some(&billboard_pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &hybrid_billboard_shader,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
+                buffers: &[mesh_vertex_layout()],
             },
-            primitive: primitive_state(None),
+            primitive: primitive_state(Some(wgpu::Face::Back)),
             depth_stencil: Some(depth_stencil_state(
                 true,
                 wgpu::CompareFunction::Less,
@@ -869,15 +948,15 @@ impl ParticleGpuRenderer {
         });
         let billboard_shadow_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Hybrid sparse grain billboard shadow-map pipeline"),
+                label: Some("Hybrid sparse 3D grain shadow-map pipeline"),
                 layout: Some(&billboard_shadow_pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &hybrid_billboard_shader,
                     entry_point: Some("vs_shadow"),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    buffers: &[],
+                    buffers: &[mesh_vertex_layout()],
                 },
-                primitive: primitive_state(None),
+                primitive: primitive_state(Some(wgpu::Face::Back)),
                 depth_stencil: Some(depth_stencil_state(
                     true,
                     wgpu::CompareFunction::Less,
@@ -1000,13 +1079,24 @@ impl ParticleGpuRenderer {
             contents: bytemuck::bytes_of(&ParticleFrameUniform::zeroed()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let hybrid_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Hybrid soil classification params"),
+            contents: bytemuck::bytes_of(&HybridParamsGpu::zeroed()),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
         let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Particle frame bind group"),
             layout: &frame_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: frame_uniform_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: frame_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: hybrid_params_buffer.as_entire_binding(),
+                },
+            ],
         });
 
         let (cube_vertices, cube_indices) = crate::cube::cube_geometry();
@@ -1070,7 +1160,11 @@ impl ParticleGpuRenderer {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         );
 
-        let appearance_buffer = create_appearance_buffer(&device, INITIAL_APPEARANCE_CAPACITY);
+        let appearance_buffer = create_appearance_buffer(
+            &device,
+            INITIAL_APPEARANCE_CAPACITY,
+            ParticleVisualPreset::Soil,
+        );
         let cpu_particle_buffer = create_dynamic_buffer(
             &device,
             "CPU DEM render particle storage",
@@ -1187,10 +1281,16 @@ impl ParticleGpuRenderer {
         let soil_surface_params_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Soil surface params bind group"),
             layout: &soil_surface_params_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: soil_surface_params_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: soil_surface_params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: hybrid_params_buffer.as_entire_binding(),
+                },
+            ],
         });
         let soil_surface_draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Soil surface draw bind group"),
@@ -1201,11 +1301,6 @@ impl ParticleGpuRenderer {
             }],
         });
 
-        let hybrid_params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Hybrid soil classification params"),
-            contents: bytemuck::bytes_of(&HybridParamsGpu::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
         let hybrid_params_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Hybrid compute uniform bind group"),
             layout: &hybrid_uniform_layout,
@@ -1276,7 +1371,7 @@ impl ParticleGpuRenderer {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Hybrid billboard indirect draw counter"),
                 contents: bytemuck::bytes_of(&DrawIndexedIndirectArgs {
-                    index_count: BILLBOARD_VERTEX_COUNT,
+                    index_count: indirect_template[SPARSE_GRAIN_MESH].index_count,
                     instance_count: 0,
                     first_index: 0,
                     base_vertex: 0,
@@ -1329,6 +1424,7 @@ impl ParticleGpuRenderer {
             crumb_render_layout,
             particle_pipeline,
             ground_pipeline,
+            soil_surface_index_buffer,
             soil_surface_pipeline,
             shadow_pipeline,
             dust_pipeline,
@@ -1362,6 +1458,7 @@ impl ParticleGpuRenderer {
             bucket_instance_capacity: INITIAL_BUCKET_INSTANCE_CAPACITY,
             appearance_buffer,
             appearance_capacity: INITIAL_APPEARANCE_CAPACITY,
+            visual_preset: ParticleVisualPreset::Soil,
             cpu_particle_buffer,
             cpu_particle_capacity: INITIAL_CPU_PARTICLE_CAPACITY,
             _shadow_texture: shadow_texture,
@@ -1390,11 +1487,24 @@ impl ParticleGpuRenderer {
             frame_counter: 0,
             effect_time: 0.0,
             last_effect_instant: None,
+            camera_override: None,
+            excavatable_soil: false,
+            soil_barriers: [[[0.0; 4]; 3]; 8],
         }
     }
 
     /// Discards transient dust and previous-velocity history. The app calls this whenever a
     /// new particle world is created, so a restart never inherits puffs from the old pile.
+    pub fn set_visual_preset(&mut self, preset: ParticleVisualPreset) {
+        if self.visual_preset == preset {
+            return;
+        }
+        self.visual_preset = preset;
+        self.appearance_buffer =
+            create_appearance_buffer(&self.device, self.appearance_capacity, preset);
+        self.reset_effects();
+    }
+
     pub fn reset_effects(&mut self) {
         self.pending_reset = true;
         self.last_effect_instant = None;
@@ -1442,10 +1552,15 @@ impl ParticleGpuRenderer {
             self.ensure_previous_velocity_capacity(particle_count);
             self.ensure_hybrid_capacity(particle_count);
         }
-        if self.last_particle_count != Some(particle_count) {
+        if self.last_particle_count.is_none()
+            || self
+                .last_particle_count
+                .is_some_and(|previous| particle_count < previous)
+        {
             self.last_particle_count = Some(particle_count);
             self.reset_effects();
         }
+        self.last_particle_count = Some(particle_count);
         let resetting = self.pending_reset;
         if resetting {
             self.pending_reset = false;
@@ -1485,7 +1600,9 @@ impl ParticleGpuRenderer {
                 SOIL_SURFACE_TOP_FRACTION,
                 particle_count as f32,
                 SOIL_SURFACE_MAX_SPEED,
-                if soil_surface_ready(self.effect_time) {
+                if soil_surface_ready(self.effect_time)
+                    && self.visual_preset != ParticleVisualPreset::Gravel
+                {
                     1.0
                 } else {
                     0.0
@@ -1495,7 +1612,7 @@ impl ParticleGpuRenderer {
                 delta_seconds,
                 SOIL_SURFACE_RISE_RATE,
                 SOIL_SURFACE_FALL_RATE,
-                0.0,
+                f32::from(self.excavatable_soil),
             ],
         };
         self.queue.write_buffer(
@@ -1515,8 +1632,8 @@ impl ParticleGpuRenderer {
             bytemuck::bytes_of(&self.indirect_template[0]),
         );
         let billboard_indirect_template = DrawIndexedIndirectArgs {
-            // Used through non-indexed `draw_indirect`, whose first word is vertex_count.
-            index_count: BILLBOARD_VERTEX_COUNT,
+            // Indexed draw uses the shared coarsest rock mesh.
+            index_count: self.indirect_template[SPARSE_GRAIN_MESH].index_count,
             instance_count: 0,
             first_index: 0,
             base_vertex: 0,
@@ -1527,7 +1644,10 @@ impl ParticleGpuRenderer {
             0,
             bytemuck::bytes_of(&billboard_indirect_template),
         );
-        let hybrid_params = self.hybrid_params();
+        let mut hybrid_params = self.hybrid_params();
+        // Excavation re-evaluates landing instead of permanently hiding lifted clods.
+        hybrid_params.hash[3] = u32::from(self.excavatable_soil);
+        hybrid_params.barriers = self.soil_barriers;
         self.queue.write_buffer(
             &self.hybrid_params_buffer,
             0,
@@ -1924,7 +2044,13 @@ impl ParticleGpuRenderer {
                     shadow_pass.set_pipeline(&self.billboard_shadow_pipeline);
                     shadow_pass.set_bind_group(0, &self.frame_bind_group, &[]);
                     shadow_pass.set_bind_group(1, &billboard_render_bind_group, &[]);
-                    shadow_pass.draw_indirect(&self.billboard_indirect_buffer, 0);
+                    let grain_mesh = &self.mesh_buffers[SPARSE_GRAIN_MESH];
+                    shadow_pass.set_vertex_buffer(0, grain_mesh.vertex_buffer.slice(..));
+                    shadow_pass.set_index_buffer(
+                        grain_mesh.index_buffer.slice(..),
+                        wgpu::IndexFormat::Uint16,
+                    );
+                    shadow_pass.draw_indexed_indirect(&self.billboard_indirect_buffer, 0);
                 }
                 if spheres_enabled {
                     shadow_pass.set_pipeline(&self.shadow_pipeline);
@@ -1996,7 +2122,11 @@ impl ParticleGpuRenderer {
                 world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 world_pass.set_bind_group(1, &self.soil_surface_draw_bind_group, &[]);
                 world_pass.set_bind_group(2, &self.shadow_only_bind_group, &[]);
-                world_pass.draw(0..SOIL_SURFACE_VERTEX_COUNT, 0..1);
+                world_pass.set_index_buffer(
+                    self.soil_surface_index_buffer.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                world_pass.draw_indexed(0..SOIL_SURFACE_INDEX_COUNT, 0, 0..1);
             }
 
             if particle_count > 0 && hybrid_enabled {
@@ -2016,7 +2146,11 @@ impl ParticleGpuRenderer {
                 world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
                 world_pass.set_bind_group(1, &billboard_render_bind_group, &[]);
                 world_pass.set_bind_group(2, &self.shadow_only_bind_group, &[]);
-                world_pass.draw_indirect(&self.billboard_indirect_buffer, 0);
+                let grain_mesh = &self.mesh_buffers[SPARSE_GRAIN_MESH];
+                world_pass.set_vertex_buffer(0, grain_mesh.vertex_buffer.slice(..));
+                world_pass
+                    .set_index_buffer(grain_mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+                world_pass.draw_indexed_indirect(&self.billboard_indirect_buffer, 0);
 
                 world_pass.set_pipeline(&self.crumb_pipeline);
                 world_pass.set_bind_group(0, &self.frame_bind_group, &[]);
@@ -2090,7 +2224,7 @@ impl ParticleGpuRenderer {
                     view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Discard,
+                        store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
                 }),
@@ -2117,10 +2251,13 @@ impl ParticleGpuRenderer {
         particle_count: u32,
     ) -> ParticleFrameUniform {
         let projection = Mat4::perspective_rh(VERTICAL_FOV_RADIANS, aspect_ratio, Z_NEAR, Z_FAR);
-        let view = Mat4::look_at_rh(PARTICLE_CAMERA_EYE, PARTICLE_CAMERA_TARGET, CAMERA_UP);
+        let (camera_eye, camera_target) = self
+            .camera_override
+            .unwrap_or((PARTICLE_CAMERA_EYE, PARTICLE_CAMERA_TARGET));
+        let view = Mat4::look_at_rh(camera_eye, camera_target, CAMERA_UP);
         let view_proj = projection * view;
 
-        let forward = (PARTICLE_CAMERA_TARGET - PARTICLE_CAMERA_EYE).normalized();
+        let forward = (camera_target - camera_eye).normalized();
         let camera_right = forward.cross(CAMERA_UP).normalized();
         let camera_up = camera_right.cross(forward).normalized();
 
@@ -2142,12 +2279,7 @@ impl ParticleGpuRenderer {
         ParticleFrameUniform {
             view_proj: view_proj.to_cols_array(),
             shadow_view_proj: shadow_view_proj.to_cols_array(),
-            camera_position: [
-                PARTICLE_CAMERA_EYE.x,
-                PARTICLE_CAMERA_EYE.y,
-                PARTICLE_CAMERA_EYE.z,
-                self.effect_time,
-            ],
+            camera_position: [camera_eye.x, camera_eye.y, camera_eye.z, self.effect_time],
             camera_right: [
                 camera_right.x,
                 camera_right.y,
@@ -2183,7 +2315,7 @@ impl ParticleGpuRenderer {
                 particle_count as f32,
                 MAX_DUST_EMISSIONS_PER_FRAME as f32,
                 DUST_CAPACITY as f32,
-                0.0,
+                self.visual_preset.material() as f32,
             ],
             projection: [Z_NEAR, Z_FAR, SOFT_DEPTH_FADE, SHADOW_DEPTH_BIAS],
             materials: self.gpu_materials,
@@ -2220,7 +2352,8 @@ impl ParticleGpuRenderer {
         let new_capacity = required
             .next_power_of_two()
             .max(INITIAL_APPEARANCE_CAPACITY);
-        self.appearance_buffer = create_appearance_buffer(&self.device, new_capacity);
+        self.appearance_buffer =
+            create_appearance_buffer(&self.device, new_capacity, self.visual_preset);
         self.appearance_capacity = new_capacity;
     }
 
@@ -2355,6 +2488,7 @@ fn hybrid_params_for(table_size: usize) -> HybridParamsGpu {
             CRUMB_IMPACT_THRESHOLD,
             CRUMB_EMISSION_GAIN,
         ],
+        barriers: [[[0.0; 4]; 3]; 8],
         crumb_dynamics: [
             CRUMB_GRAVITY,
             CRUMB_DRAG,
@@ -2400,13 +2534,24 @@ fn create_mesh(
     }
 }
 
-fn create_appearance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
-    let appearances: Vec<ParticleAppearance> =
-        (0..capacity as u32).map(appearance_for_particle).collect();
+fn create_appearance_buffer(
+    device: &wgpu::Device,
+    capacity: usize,
+    preset: ParticleVisualPreset,
+) -> wgpu::Buffer {
+    let appearances: Vec<ParticleAppearance> = (0..capacity as u32)
+        .map(|index| appearance_for_particle(index, preset))
+        .collect();
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Particle appearance records"),
         contents: bytemuck::cast_slice(&appearances),
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | if cfg!(test) {
+                wgpu::BufferUsages::COPY_SRC
+            } else {
+                wgpu::BufferUsages::empty()
+            },
     })
 }
 
@@ -2604,6 +2749,444 @@ fn ground_instance_layout() -> wgpu::VertexBufferLayout<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Full excavator frame, including kinematic updates, DEM and both renderers.
+    #[test]
+    #[ignore = "manual excavator plus DEM 1280x720 benchmark; requires GPU"]
+    fn profile_excavator_scene() {
+        use crate::excavator::Excavator;
+        use crate::excavator_renderer::ExcavatorRenderer;
+        let (device, queue) = test_device().expect("benchmark needs a GPU");
+        let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+        let mut renderer = ParticleGpuRenderer::new(&device, &queue, format);
+        let frame = offscreen_frame(&device, 1280, 720);
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Excavator benchmark scene layout"),
+            entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT, 96)],
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Excavator benchmark camera"),
+            size: 96,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            }],
+        });
+        let mesh = ExcavatorRenderer::new(&device, format, &layout);
+        let mut machine = Excavator::default();
+        let mut demo = crate::particles::ParticleDemo::gpu(
+            &device,
+            &queue,
+            crate::editor::SimulationConfig {
+                drop_height: 0.5,
+                ..crate::editor::SimulationConfig::DEFAULT
+            },
+        );
+        let mut times = Vec::new();
+        let schedule: Vec<_> = crate::excavator::SCOOP_CYCLE
+            .iter()
+            .flat_map(|&(stage, seconds, keys)| {
+                std::iter::repeat_n((stage, keys), (seconds * 60.0).round() as usize)
+            })
+            .collect();
+        for (index, &(stage, keys)) in schedule.iter().enumerate() {
+            let start = Instant::now();
+            machine.keys = keys.iter().copied().collect();
+            for _ in 0..2 {
+                let old = machine.clone();
+                machine.step(1.0 / 120.0);
+                demo.step_with_bodies(&machine.contact_bodies(&old, 1.0 / 120.0), 1.0 / 480.0, 4);
+            }
+            let (eye, target) = machine.camera();
+            renderer.set_camera(Some((eye, target)));
+            renderer.set_excavatable_soil(true);
+            renderer.set_soil_barriers(Some(&machine));
+            mesh.update(&queue, &machine);
+            let matrix = Mat4::perspective_rh(VERTICAL_FOV_RADIANS, 1280.0 / 720.0, Z_NEAR, Z_FAR)
+                * Mat4::look_at_rh(eye, target, CAMERA_UP);
+            let light = LIGHT_DIRECTION.normalized();
+            let mut raw = matrix.to_cols_array().to_vec();
+            raw.extend([
+                [light.x, light.y, light.z, 0.0],
+                [1.0, 1.0, 1.0, LIGHT_INTENSITY],
+            ]);
+            queue.write_buffer(&uniforms, 0, bytemuck::cast_slice(&raw));
+            renderer.last_effect_instant =
+                Some(Instant::now() - std::time::Duration::from_secs_f32(1.0 / 60.0));
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render_world(
+                &mut encoder,
+                demo.render_source(),
+                demo.render_boxes(),
+                &frame.target_view,
+                &frame.depth,
+                &frame.depth_view,
+                &frame.depth_copy,
+                &frame.depth_copy_view,
+                1280,
+                720,
+                1280.0 / 720.0,
+                wgpu::Color {
+                    r: 0.01444,
+                    g: 0.01444,
+                    b: 0.01444,
+                    a: 1.0,
+                },
+                ParticleDisplayMode::Soil,
+            );
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Excavator benchmark mesh pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &frame.target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &frame.depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                mesh.draw(&mut pass, &bind);
+            }
+            queue.submit(Some(encoder.finish()));
+            device.poll(wgpu::PollType::Wait).unwrap();
+            if index > 10 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            if schedule.get(index + 1).is_none_or(|next| next.0 != stage) {
+                let capture = match stage {
+                    "settled" => Some(4059),
+                    "held" => Some(4359),
+                    "carried" => Some(4360),
+                    "dumped" => Some(4361),
+                    _ => None,
+                };
+                if let Some(number) = capture {
+                    save_profile_frame(&device, &queue, &frame, number);
+                }
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "EXCAVATOR DEM+render 2048, 1280x720: median {:.3}ms p95 {:.3}ms",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
+        let particles = demo.snapshot();
+        assert!(particles.iter().all(|p| p
+            .position
+            .iter()
+            .chain(&p.velocity)
+            .all(|v| v.is_finite())));
+        assert!(particles.iter().all(|p| p.position[1] > -0.15));
+        assert!(
+            machine.position.x > -3.2,
+            "scripted drive did not move the excavator"
+        );
+        let surface: Vec<[f32; 4]> =
+            read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(
+            surface.iter().any(|cell| cell[1] > 0.5),
+            "excavator scene lost realistic soil surface"
+        );
+    }
+
+    /// Explicit local benchmark, excluded from the regular correctness suite.
+    #[test]
+    #[ignore = "8192 live GPU deposition plus renderer benchmark"]
+    fn profile_gpu_deposition_8192() {
+        let (device, queue) = test_device().expect("GPU required");
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let frame = offscreen_frame(&device, 1280, 720);
+        let mut demo = crate::particles::ParticleDemo::gpu_pouring(
+            &device,
+            &queue,
+            crate::editor::SimulationConfig {
+                particle_count: 8192,
+                ..crate::editor::SimulationConfig::DEFAULT
+            },
+        );
+        let mut times = Vec::new();
+        let mut settled_start = Vec::new();
+        for index in 0..6600 {
+            let start = Instant::now();
+            demo.step_many(simp_particles::DEFAULT_STEP_SECONDS, 8);
+            renderer.last_effect_instant =
+                Some(Instant::now() - std::time::Duration::from_secs_f32(1.0 / 60.0));
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            renderer.render_world(
+                &mut encoder,
+                demo.render_source(),
+                demo.render_boxes(),
+                &frame.target_view,
+                &frame.depth,
+                &frame.depth_view,
+                &frame.depth_copy,
+                &frame.depth_copy_view,
+                1280,
+                720,
+                1280.0 / 720.0,
+                wgpu::Color::BLACK,
+                ParticleDisplayMode::Soil,
+            );
+            queue.submit(Some(encoder.finish()));
+            device.poll(wgpu::PollType::Wait).unwrap();
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            if index == 6000 {
+                settled_start = demo.snapshot();
+            }
+            if index == 6599 {
+                save_profile_frame(&device, &queue, &frame, 8192);
+            }
+        }
+        let particles = demo.snapshot();
+        let bounds = |axis: usize| {
+            let lo = particles
+                .iter()
+                .map(|p| p.position[axis])
+                .fold(f32::INFINITY, f32::min);
+            let hi = particles
+                .iter()
+                .map(|p| p.position[axis])
+                .fold(f32::NEG_INFINITY, f32::max);
+            (lo, hi)
+        };
+        let vmax = particles
+            .iter()
+            .map(Particle::speed)
+            .fold(0.0_f32, f32::max);
+        eprintln!(
+            "DEPOSITION count={} x={:?} y={:?} z={:?} vmax={vmax}",
+            particles.len(),
+            bounds(0),
+            bounds(1),
+            bounds(2)
+        );
+        for (name, range) in [("feeding", 1800..4800), ("settled", 6000..6600)] {
+            let mut values = times[range].to_vec();
+            values.sort_by(f64::total_cmp);
+            eprintln!(
+                "{name}: median {:.3}ms p95 {:.3}ms",
+                values[values.len() / 2],
+                values[values.len() * 95 / 100]
+            );
+        }
+        let mut movement: Vec<f32> = particles
+            .iter()
+            .zip(&settled_start)
+            .map(|(a, b)| {
+                a.position
+                    .iter()
+                    .zip(b.position)
+                    .map(|(x, y)| (x - y).powi(2))
+                    .sum::<f32>()
+                    .sqrt()
+            })
+            .collect();
+        movement.sort_by(f32::total_cmp);
+        eprintln!(
+            "settled displacement 10s: p95={}m max={}m",
+            movement[movement.len() * 95 / 100],
+            movement.last().unwrap()
+        );
+        assert!(
+            movement[movement.len() * 95 / 100] < 0.02,
+            "bulk pile keeps flowing after deposition"
+        );
+        assert_eq!(particles.len(), 8192);
+        assert!(particles.iter().all(|p| p
+            .position
+            .iter()
+            .chain(&p.velocity)
+            .all(|v| v.is_finite())));
+        assert!(bounds(1).1 > 1.0, "pile did not grow vertically");
+    }
+
+    #[test]
+    #[ignore = "manual 1280x720 render benchmark; run release with --nocapture"]
+    fn profile_sparse_grain_render() {
+        let (device, queue) = test_device().expect("benchmark needs a GPU");
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let frame = offscreen_frame(&device, 1280, 720);
+        let material = simp_particles::SoilMaterial::DRY_SOIL;
+        let mut particles = simp_particles::cohesive_clod(2048, 0.065, &material, 0.0).particles;
+        // A sparse cloud is the worst case for the new grain mesh, without DEM cost.
+        for (i, p) in particles.iter_mut().enumerate() {
+            p.position = [
+                (i % 64) as f32 * 0.17 - 5.4,
+                0.2 + ((i / 64) % 4) as f32 * 0.20,
+                (i / 256) as f32 * 0.42 - 1.5,
+            ];
+            p.velocity = [0.0; 3];
+        }
+        let boxes = [RenderBox {
+            center: Vec3::new(0.0, -0.22, 0.0),
+            orientation: crate::math::Quat::IDENTITY,
+            half_extents: Vec3::new(12.0, 0.22, 12.0),
+            albedo_srgb: crate::particles::GROUND_ALBEDO_SRGB,
+        }];
+        let mut samples = Vec::new();
+        for index in 0..100 {
+            let start = Instant::now();
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            renderer.render_world(
+                &mut encoder,
+                ParticleRenderSource::Cpu(&particles),
+                &boxes,
+                &frame.target_view,
+                &frame.depth,
+                &frame.depth_view,
+                &frame.depth_copy,
+                &frame.depth_copy_view,
+                1280,
+                720,
+                1280.0 / 720.0,
+                wgpu::Color::BLACK,
+                ParticleDisplayMode::Soil,
+            );
+            queue.submit(Some(encoder.finish()));
+            device.poll(wgpu::PollType::Wait).expect("GPU wait failed");
+            if index >= 20 {
+                samples.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "1280x720 sparse 2048 render: median={:.3}ms p95={:.3}ms",
+            samples[samples.len() / 2],
+            samples[samples.len() * 95 / 100]
+        );
+
+        // End-to-end workload: real GPU DEM (8 x 480 Hz steps) and the actual renderer.
+        let clod = simp_particles::cohesive_clod(2048, 0.065, &material, 0.0);
+        let mut world = simp_particles::gpu::GpuParticleWorld::new_with_bonds(
+            &device,
+            &queue,
+            &clod.particles,
+            &clod.bonds,
+            &material,
+            &[simp_particles::ground(0.0)],
+        );
+        renderer.reset_effects();
+        let mut frame_times = Vec::new();
+        for index in 0..360 {
+            let start = Instant::now();
+            world.step_many(simp_particles::DEFAULT_STEP_SECONDS, 8);
+            renderer.last_effect_instant =
+                Some(Instant::now() - std::time::Duration::from_secs_f32(1.0 / 60.0));
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            renderer.render_world(
+                &mut encoder,
+                ParticleRenderSource::Gpu {
+                    buffer: world.particle_buffer(),
+                    count: 2048,
+                },
+                &boxes,
+                &frame.target_view,
+                &frame.depth,
+                &frame.depth_view,
+                &frame.depth_copy,
+                &frame.depth_copy_view,
+                1280,
+                720,
+                1280.0 / 720.0,
+                wgpu::Color::BLACK,
+                ParticleDisplayMode::Soil,
+            );
+            queue.submit(Some(encoder.finish()));
+            device.poll(wgpu::PollType::Wait).expect("GPU wait failed");
+            frame_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            if [25, 55, 359].contains(&index) {
+                save_profile_frame(&device, &queue, &frame, index);
+            }
+        }
+        for (phase, range) in [("fall", 5..35), ("impact", 35..95), ("settled", 300..360)] {
+            let mut times = frame_times[range].to_vec();
+            times.sort_by(f64::total_cmp);
+            eprintln!(
+                "GPU DEM + render {phase}: median={:.3}ms p95={:.3}ms",
+                times[times.len() / 2],
+                times[times.len() * 95 / 100]
+            );
+        }
+        eprintln!(
+            "settled sleeping={}/2048 active_bonds={}",
+            world.sleeping_count(),
+            world.active_bond_count()
+        );
+    }
+
+    fn save_profile_frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &OffscreenFrame,
+        index: usize,
+    ) {
+        let row = 1280 * 4;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Profile screenshot"),
+            size: (row * 720) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            frame._target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(720),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1280,
+                height: 720,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            sender.send(r).unwrap();
+        });
+        device.poll(wgpu::PollType::Wait).unwrap();
+        receiver.recv().unwrap().unwrap();
+        let pixels = staging.slice(..).get_mapped_range();
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&(54 + row * 720).to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1280i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&(-720i32).to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&pixels);
+        std::fs::write(format!("target/profile-soil-{index}.bmp"), bmp).unwrap();
+    }
 
     #[test]
     fn soil_surface_starts_before_impact_instead_of_popping_in_later() {
@@ -2832,7 +3415,7 @@ mod tests {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Bgra8UnormSrgb,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let target_view = target.create_view(&wgpu::TextureViewDescriptor::default());
@@ -3036,6 +3619,30 @@ mod tests {
         assert!(spheres > 0, "Both mode must draw physical spheres");
         assert!(clods > 0, "Both mode must draw clods");
         assert!(billboards > 0, "Both mode must draw sparse billboards");
+        for preset in [
+            ParticleVisualPreset::Sand,
+            ParticleVisualPreset::WetSand,
+            ParticleVisualPreset::Gravel,
+            ParticleVisualPreset::Soil,
+        ] {
+            renderer.set_visual_preset(preset);
+            let (_, _, _, clods, grains) = render_mode(&mut renderer, ParticleDisplayMode::Soil);
+            let appearances: Vec<ParticleAppearance> =
+                read_typed(&device, &queue, &renderer.appearance_buffer);
+            assert!(appearances.iter().all(|a| a.material == preset.material()));
+            let frame = renderer.build_frame_uniform(
+                1280,
+                720,
+                1280.0 / 720.0,
+                0.0,
+                particles.len() as u32,
+            );
+            assert_eq!(frame.counts[3], preset.material() as f32);
+            if preset == ParticleVisualPreset::Gravel {
+                assert_eq!(clods, 0, "gravel must stay discrete");
+                assert!(grains > 0);
+            }
+        }
     }
 
     #[test]
@@ -3388,6 +3995,256 @@ mod tests {
             .all(|node| node.reserved == 0));
         assert!(reset_state.iter().all(|cell| cell[1] == 0.0));
         assert!(read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) >= 2);
+    }
+
+    #[test]
+    fn steel_separates_bucket_soil_from_ground_skin_and_clods() {
+        let Some((device, queue)) = test_device() else {
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        renderer.set_excavatable_soil(true);
+        // Thin bucket bottom between two dense, stationary layers near the floor.
+        renderer.soil_barriers[0] = [
+            [0.0, 0.22, 0.0, 1.0],
+            [0.5, 0.015, 0.5, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let particles: Vec<_> = (0..128)
+            .map(|i| {
+                test_particle_at(
+                    [
+                        (i % 8) as f32 * 0.125 - 0.44,
+                        0.07 + (i / 64) as f32 * 0.30,
+                        ((i / 8) % 8) as f32 * 0.125 - 0.44,
+                    ],
+                    [0.0; 3],
+                    i,
+                )
+            })
+            .collect();
+        renderer.last_particle_count = Some(particles.len());
+        renderer.pending_reset = false;
+        renderer.effect_time = SOIL_SURFACE_SETTLE_SECONDS + 0.05;
+        let frame = offscreen_frame(&device, 256, 256);
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        let nodes: Vec<HybridNodeGpu> = read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        for layer in 0..2 {
+            let start = layer * 64;
+            let dense = nodes[start..start + 64]
+                .iter()
+                .filter(|n| n.flags & 1 != 0)
+                .count();
+            assert!(
+                dense >= 60,
+                "steel must not turn dense soil into individual grains: {dense}"
+            );
+            for node in &nodes[start..start + 64] {
+                assert_eq!(
+                    node.flags & 8 != 0,
+                    layer == 1,
+                    "only soil above the bottom is supported by steel"
+                );
+                if node.cluster != u32::MAX {
+                    assert_eq!(
+                        node.cluster as usize / 64,
+                        layer,
+                        "a clod must never claim across steel"
+                    );
+                }
+            }
+        }
+        let instances: Vec<ClodInstanceGpu> =
+            read_typed(&device, &queue, &renderer.clod_instances_buffer);
+        assert!(
+            instances[64..128]
+                .iter()
+                .filter(|c| c.identity[3] != 0)
+                .count()
+                >= 2,
+            "bucket contents must retain volumetric soil clods"
+        );
+        let density = read_u32(&device, &queue, &renderer.soil_surface_density_buffer);
+        assert!(
+            density.iter().any(|v| *v > 0),
+            "ground below steel must retain its soil skin"
+        );
+        let heights: Vec<[f32; 4]> =
+            read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(
+            heights.iter().filter(|c| c[1] > 0.5).all(|c| c[0] < 0.22),
+            "bucket contents must not be projected into the ground heightfield"
+        );
+        let billboards = read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer);
+        assert!(
+            billboards < 64,
+            "nearby steel must not replace the soil renderer: {billboards}"
+        );
+
+        // An inclined plate with dense soil on each side must also separate clusters.
+        // Raise both layers to keep them volumetric, and rotate the real OBB and grains.
+        let angle = 0.6_f32;
+        let rotation = crate::math::Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), angle);
+        renderer.soil_barriers[0] = [
+            [0.0, 1.22, 0.0, 1.0],
+            [0.5, 0.015, 0.5, 0.0],
+            [rotation.x, rotation.y, rotation.z, rotation.w],
+        ];
+        let tilted: Vec<_> = particles
+            .iter()
+            .map(|p| {
+                let local = rotation.rotate_vec(Vec3::new(
+                    p.position[0],
+                    p.position[1] - 0.22,
+                    p.position[2],
+                ));
+                let mut p = *p;
+                p.position = [local.x, local.y + 1.22, local.z];
+                p
+            })
+            .collect();
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &tilted,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        let tilted_nodes: Vec<HybridNodeGpu> =
+            read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        for (i, node) in tilted_nodes[..128].iter().enumerate() {
+            if node.cluster != u32::MAX {
+                assert_eq!(
+                    node.cluster as usize / 64,
+                    i / 64,
+                    "tilted steel must separate clods"
+                );
+            }
+        }
+        assert!(read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) >= 4);
+        assert!(read_instance_count(&device, &queue, &renderer.billboard_indirect_buffer) < 64);
+    }
+
+    #[test]
+    fn excavator_soil_keeps_realistic_surface_and_lifted_clods_without_ghost_columns() {
+        let Some((device, queue)) = test_device() else {
+            eprintln!("no compute adapter; skipping excavatable soil test");
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        renderer.set_excavatable_soil(true);
+        let frame = offscreen_frame(&device, 256, 256);
+        let mut particles = Vec::new();
+        for z in 0..4 {
+            for y in 0..5 {
+                for x in 0..6 {
+                    particles.push(test_particle_at(
+                        [
+                            -1.0 + x as f32 * 0.125,
+                            0.065 + y as f32 * 0.125,
+                            -0.2 + z as f32 * 0.125,
+                        ],
+                        [0.0; 3],
+                        particles.len() as u32,
+                    ));
+                }
+            }
+        }
+        renderer.last_particle_count = Some(particles.len());
+        renderer.pending_reset = false;
+        renderer.effect_time = SOIL_SURFACE_SETTLE_SECONDS + 0.05;
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        let ground: Vec<[f32; 4]> =
+            read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(
+            ground.iter().any(|cell| cell[1] > 0.5),
+            "F4 must use the realistic soil surface"
+        );
+        let nodes: Vec<HybridNodeGpu> = read_typed(&device, &queue, &renderer.hybrid_nodes_buffer);
+        assert!(nodes[..particles.len()]
+            .iter()
+            .any(|node| node.reserved & 1 != 0));
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.clod_indirect_buffer),
+            0
+        );
+
+        // A stopped raised bucket is the difficult case: speed filtering alone would leave
+        // permanent hidden grains and draw a ground-to-bucket pillar under its contents.
+        for particle in &mut particles {
+            particle.position[1] += 2.0;
+        }
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        assert!(
+            read_instance_count(&device, &queue, &renderer.clod_indirect_buffer) >= 2,
+            "lifted soil must reappear as realistic volumetric clods"
+        );
+        let lifted: Vec<[f32; 4]> =
+            read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(
+            lifted.iter().all(|cell| cell[1] == 0.0),
+            "excavated columns must clear immediately"
+        );
+        let density = read_u32(&device, &queue, &renderer.soil_surface_density_buffer);
+        assert!(
+            density.iter().all(|value| *value == 0),
+            "suspended soil must not make a heightfield pillar"
+        );
+
+        // Soil can be dropped back onto the ground without restarting the scene.
+        for particle in &mut particles {
+            particle.position[1] -= 2.0;
+        }
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        let returned: Vec<[f32; 4]> =
+            read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(returned.iter().any(|cell| cell[1] > 0.5));
+        assert_eq!(
+            read_instance_count(&device, &queue, &renderer.clod_indirect_buffer),
+            0
+        );
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Spheres,
+        );
+        let debug_surface: Vec<[f32; 4]> =
+            read_typed(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(debug_surface.iter().all(|cell| cell[1] == 0.0));
     }
 
     #[test]

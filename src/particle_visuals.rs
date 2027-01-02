@@ -24,7 +24,7 @@ pub const MAX_CRUMB_EMISSIONS_PER_FRAME: u32 = 28;
 
 #[cfg(test)]
 pub const PARTICLE_MATERIAL_NAMES: [&str; PARTICLE_MATERIAL_COUNT] =
-    ["Sand", "Soil", "Gravel", "Stone"];
+    ["Sand", "Soil", "Gravel", "Wet sand"];
 
 /// Material preset authored in sRGB. The GPU palette stores linear-light values.
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +45,7 @@ pub struct ParticleMaterialDefinition {
     pub min_flatness: f32,
 }
 
-/// Four dry-ground looks. The entries are deliberately distinct in hue, roughness and grain
+/// Four editor-selected ground looks. The entries are deliberately distinct in hue, roughness and grain
 /// size; all sizes stay at or below one physical radius so appearance never inflates the DEM
 /// collision volume.
 pub const MATERIAL_DEFINITIONS: [ParticleMaterialDefinition; PARTICLE_MATERIAL_COUNT] = [
@@ -92,18 +92,18 @@ pub const MATERIAL_DEFINITIONS: [ParticleMaterialDefinition; PARTICLE_MATERIAL_C
         min_flatness: 0.54,
     },
     ParticleMaterialDefinition {
-        primary_srgb: [0x74, 0x6F, 0x67],
-        secondary_srgb: [0x43, 0x40, 0x3B],
-        dust_srgb: [0xAC, 0xA6, 0x9A],
-        roughness: 0.66,
+        primary_srgb: [0x88, 0x70, 0x4C],
+        secondary_srgb: [0x57, 0x45, 0x2F],
+        dust_srgb: [0xB0, 0x97, 0x70],
+        roughness: 0.62,
         metallic: 0.0,
-        roughness_variation: 0.17,
-        dust_opacity: 0.18,
-        relief_strength: 0.0009,
+        roughness_variation: 0.12,
+        dust_opacity: 0.07,
+        relief_strength: 0.0007,
         speckle_strength: 0.18,
-        size_min: 0.86,
-        size_max: 1.0,
-        min_flatness: 0.48,
+        size_min: 0.50,
+        size_max: 0.74,
+        min_flatness: 0.80,
     },
 ];
 
@@ -149,15 +149,28 @@ const _: () = {
     assert!(size_of::<ParticleMaterialGpu>() * PARTICLE_MATERIAL_COUNT == 320);
 };
 
-/// Material thresholds over the upper 24 bits of the index hash (24/44/23/9 %). WGSL uses
-/// the same constants. Soil dominates so a dirt pile reads as earth rather than a rock pile.
-const SAND_ROLL_END: u32 = 4_026_532;
-const SOIL_ROLL_END: u32 = 11_408_507;
-const GRAVEL_ROLL_END: u32 = 15_267_266;
+/// Application-side look, selected explicitly by the editor rather than random mixing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParticleVisualPreset {
+    #[default]
+    Soil,
+    Sand,
+    WetSand,
+    Gravel,
+}
 
-/// Small, fast, full-avalanche integer mixer. `material_for_particle` and `dust.wgsl`
-/// duplicate this function bit-for-bit so dust can pick the same material tint without an
-/// extra storage buffer in the emission shader.
+impl ParticleVisualPreset {
+    pub const fn material(self) -> u32 {
+        match self {
+            Self::Sand => 0,
+            Self::Soil => 1,
+            Self::Gravel => 2,
+            Self::WetSand => 3,
+        }
+    }
+}
+
+/// Small deterministic integer mixer shared with renderer shaders.
 pub const fn mix32(value: u32) -> u32 {
     let mut mixed = value;
     mixed ^= mixed >> 16;
@@ -168,34 +181,20 @@ pub const fn mix32(value: u32) -> u32 {
     mixed
 }
 
-/// Deterministic look distribution: roughly 24% sand, 44% soil, 23% gravel and 9% stone.
-pub fn material_for_particle(index: u32) -> u32 {
-    let roll = mix32(index ^ 0xA5A5_5A5A) >> 8;
-    if roll < SAND_ROLL_END {
-        0
-    } else if roll < SOIL_ROLL_END {
-        1
-    } else if roll < GRAVEL_ROLL_END {
-        2
-    } else {
-        3
-    }
-}
-
 /// Converts a material index to the mesh family used by the LOD buckets: 0 is a smooth
 /// rounded grain, 1 is a faceted rock mesh.
 #[cfg(test)]
 pub fn mesh_family_for_material(material: u32) -> u32 {
-    if material >= 2 {
+    if material == 2 {
         1
     } else {
         0
     }
 }
 
-/// Builds the compact appearance record for one particle. This depends only on the index.
-pub fn appearance_for_particle(index: u32) -> ParticleAppearance {
-    let material = material_for_particle(index);
+/// Builds a deterministic appearance from the particle index and the selected look.
+pub fn appearance_for_particle(index: u32, preset: ParticleVisualPreset) -> ParticleAppearance {
+    let material = preset.material();
     let definition = &MATERIAL_DEFINITIONS[material as usize];
     // This is the same stable entropy as `simp_particles::clump_seed_for_index`. Keeping
     // the formula here preserves the data-only renderer boundary; a test pins the match.
@@ -348,8 +347,8 @@ mod tests {
     fn appearance_is_seeded_indexed_and_never_exceeds_the_physics_radius() {
         let mut material_counts = [0_usize; PARTICLE_MATERIAL_COUNT];
         for index in 0..12_288_u32 {
-            let first = appearance_for_particle(index);
-            let second = appearance_for_particle(index);
+            let first = appearance_for_particle(index, ParticleVisualPreset::Soil);
+            let second = appearance_for_particle(index, ParticleVisualPreset::Soil);
             assert_eq!(first, second);
 
             let material = first.material as usize;
@@ -358,15 +357,10 @@ mod tests {
             assert!((definition.size_min..=definition.size_max).contains(&first.size_scale));
             assert!(first.size_scale > 0.0 && first.size_scale <= 1.0);
             assert!((definition.min_flatness..=1.0).contains(&first.flatness));
-            assert_eq!(mesh_family_for_material(first.material) == 1, material >= 2);
+            assert_eq!(mesh_family_for_material(first.material) == 1, material == 2);
         }
 
-        for count in material_counts {
-            assert!(
-                count > 1_000,
-                "material distribution is too skewed: {count}"
-            );
-        }
+        assert_eq!(material_counts, [0, 12_288, 0, 0]);
     }
 
     #[test]
@@ -395,27 +389,31 @@ mod tests {
         assert_eq!(mesh_family_for_material(0), 0);
         assert_eq!(mesh_family_for_material(1), 0);
         assert_eq!(mesh_family_for_material(2), 1);
-        assert_eq!(mesh_family_for_material(3), 1);
+        assert_eq!(mesh_family_for_material(3), 0);
     }
 
     #[test]
-    fn material_hash_matches_the_reference_values_shared_with_wgsl() {
-        // These values are produced by the same mixer and thresholds copied into dust.wgsl.
-        assert_eq!(material_for_particle(0), 0);
-        assert_eq!(material_for_particle(1), 2);
-        assert_eq!(material_for_particle(2), 1);
-        assert_eq!(material_for_particle(3), 2);
-        let mut seen = HashSet::new();
-        for index in 0..128 {
-            seen.insert(material_for_particle(index));
+    fn visual_preset_selects_one_material_without_random_admixtures() {
+        for preset in [
+            ParticleVisualPreset::Soil,
+            ParticleVisualPreset::Sand,
+            ParticleVisualPreset::WetSand,
+            ParticleVisualPreset::Gravel,
+        ] {
+            for index in 0..128 {
+                assert_eq!(
+                    appearance_for_particle(index, preset).material,
+                    preset.material()
+                );
+            }
         }
-        assert_eq!(seen.len(), PARTICLE_MATERIAL_COUNT);
+        assert_ne!(particle_materials_gpu()[0], particle_materials_gpu()[3]);
     }
 
     #[test]
     fn appearance_seed_describes_the_same_multisphere_clump_as_the_physics_side() {
         for index in 0..2_048_u32 {
-            let appearance = appearance_for_particle(index);
+            let appearance = appearance_for_particle(index, ParticleVisualPreset::Soil);
             assert_eq!(appearance.seed, simp_particles::clump_seed_for_index(index));
             let shape = simp_particles::clump_shape(appearance.seed);
             assert!((2..=4).contains(&shape.count));

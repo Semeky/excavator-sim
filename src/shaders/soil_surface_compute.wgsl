@@ -36,13 +36,14 @@ struct SoilSurfaceParams {
     // z = maximum grain speed for inclusion, w = 1 once the visual skin is allowed to form.
     surface: vec4<f32>,
     // x = frame delta seconds, y = rising response (1/s), z = retreat response (1/s),
-    // w reserved.
+    // w = reversible excavatable surface, rebuilt without stale history.
     motion: vec4<f32>,
 }
 
 const SURFACE_BASE_HEIGHT: f32 = -0.015;
 
 @group(0) @binding(0) var<uniform> surface_params: SoilSurfaceParams;
+@group(0) @binding(1) var<uniform> steel: SoilBarrierParams;
 @group(1) @binding(0) var<storage, read> particles: array<Particle>;
 @group(1) @binding(1) var<storage, read_write> surface_heights: array<atomic<u32>>;
 @group(1) @binding(2) var<storage, read_write> surface_density: array<atomic<u32>>;
@@ -60,9 +61,17 @@ fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
     }
     let particle = particles[index];
     let node = hybrid_nodes[index];
+    // Grains above steel stay volumetric; the ground on its other side keeps its skin.
+    if ((node.flags & 8u) != 0u) { return; }
     var landed_soil = false;
     if ((node.flags & CLOD_MEMBER_FLAG) != 0u && node.cluster != NO_CLUSTER) {
         landed_soil = (hybrid_nodes[node.cluster].reserved & 1u) != 0u;
+    }
+    if (surface_params.motion.w > 0.5 && !landed_soil
+        && particle.position.y > particle.radius * 2.0) {
+        // Detached soil belongs to its volumetric clod/grain, even if a raised bucket stops.
+        // Splatting it into a ground heightfield would create a tall solid column below it.
+        return;
     }
     if (!landed_soil
         && dot(particle.velocity, particle.velocity)
@@ -75,6 +84,11 @@ fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let shifted_xz = particle.position.xz
         + vec2<f32>(surface_params.grid.x, surface_params.grid.x);
     let base = vec2<i32>(floor(shifted_xz * surface_params.grid.z));
+    var steel_mask = 0u;
+    let reach = surface_params.grid.w + particle.radius * surface_params.surface.x;
+    for (var b = 0u; b < 8u; b += 1u) {
+        if (soil_barrier_near(particle.position, reach, steel.barriers[b])) { steel_mask |= 1u << b; }
+    }
 
     for (var offset_z: i32 = -2; offset_z <= 2; offset_z = offset_z + 1) {
         for (var offset_x: i32 = -2; offset_x <= 2; offset_x = offset_x + 1) {
@@ -90,6 +104,14 @@ fn splat_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
             if (distance(center, particle.position.xz) > surface_params.grid.w) {
                 continue;
             }
+            // A splat must not spread a ground column laterally through a bucket plate.
+            var blocked = false;
+            let splat_point = vec3<f32>(center.x, top, center.y);
+            for (var b = 0u; b < 8u; b += 1u) {
+                if ((steel_mask & (1u << b)) == 0u) { continue; }
+                blocked = blocked || soil_barrier_hit(particle.position, splat_point, steel.barriers[b]).w <= 1.0;
+            }
+            if (blocked) { continue; }
             let slot = u32(cell.y) * SOIL_GRID_SIZE + u32(cell.x);
             atomicMax(&surface_heights[slot], top_bits);
             atomicAdd(&surface_density[slot], 1u);
@@ -114,7 +136,7 @@ fn settle_surface(@builtin(global_invocation_id) invocation: vec3<u32>) {
     let dt = clamp(surface_params.motion.x, 0.0, 0.05);
     let rising = target_coverage >= previous.y || target_height > previous.x;
     let rate = select(surface_params.motion.z, surface_params.motion.y, rising);
-    let weight = 1.0 - exp(-max(rate, 0.0) * dt);
+    let weight = select(1.0 - exp(-max(rate, 0.0) * dt), 1.0, surface_params.motion.w > 0.5);
     let height = mix(previous.x, target_height, weight);
     let coverage = mix(previous.y, target_coverage, weight);
     surface_state[index] = vec4<f32>(

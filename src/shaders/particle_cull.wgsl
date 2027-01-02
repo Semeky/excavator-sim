@@ -94,7 +94,7 @@ fn cull_particles(@builtin(global_invocation_id) invocation: vec3<u32>) {
 
     // Smooth sphere for sand/soil, faceted icosphere for gravel/stone.
     let material = appearances[index].material;
-    let family = select(0u, 1u, material >= 2u);
+    let family = select(0u, 1u, material == 2u);
     let bucket = lod * 2u + family;
     let slot = atomicAdd(&indirect[bucket].instance_count, 1u);
     if (slot < count) {

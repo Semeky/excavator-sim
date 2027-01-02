@@ -2,6 +2,8 @@
 //! pass and a screen-space FPS overlay pass.
 
 use crate::cube::{cube_geometry, CubeVertex, HALF_EXTENT, INDEX_COUNT};
+use crate::excavator::Excavator;
+use crate::excavator_renderer::ExcavatorRenderer;
 use crate::hud::{build_fps_vertices, UiVertex};
 use crate::math::{Mat4, Vec3};
 use crate::particle_renderer::ParticleGpuRenderer;
@@ -116,6 +118,7 @@ pub struct Renderer {
     depth_copy_view: wgpu::TextureView,
     _depth_copy_texture: wgpu::Texture,
     particle_renderer: ParticleGpuRenderer,
+    excavator_renderer: ExcavatorRenderer,
     clear_color: wgpu::Color,
     fps_text_linear: [f32; 4],
     fps_shadow_linear: [f32; 4],
@@ -368,6 +371,7 @@ impl Renderer {
             1.0,
         ];
         let particle_renderer = ParticleGpuRenderer::new(&device, &queue, format);
+        let excavator_renderer = ExcavatorRenderer::new(&device, format, &scene_bind_group_layout);
 
         Ok(Self {
             surface,
@@ -389,6 +393,7 @@ impl Renderer {
             depth_copy_view,
             _depth_copy_texture: depth_copy_texture,
             particle_renderer,
+            excavator_renderer,
             clear_color,
             fps_text_linear,
             fps_shadow_linear,
@@ -427,6 +432,13 @@ impl Renderer {
             self.depth_copy_view = depth_copy_view;
             self._depth_copy_texture = depth_copy_texture;
         }
+    }
+
+    pub fn set_particle_visual_preset(
+        &mut self,
+        preset: crate::particle_visuals::ParticleVisualPreset,
+    ) {
+        self.particle_renderer.set_visual_preset(preset);
     }
 
     /// Draws one frame: the physics scene plus the FPS overlay in the top-left corner.
@@ -581,7 +593,31 @@ impl Renderer {
         scale_factor: f64,
         overlay_vertices: &[UiVertex],
         display_mode: ParticleDisplayMode,
+        excavator: Option<&Excavator>,
     ) -> Result<(), wgpu::SurfaceError> {
+        self.particle_renderer
+            .set_camera(excavator.map(Excavator::camera));
+        self.particle_renderer
+            .set_excavatable_soil(excavator.is_some());
+        self.particle_renderer.set_soil_barriers(excavator);
+        if let Some(machine) = excavator {
+            self.excavator_renderer.update(&self.queue, machine);
+            let (eye, target) = machine.camera();
+            let projection = Mat4::perspective_rh(
+                VERTICAL_FOV_RADIANS,
+                self.config.width as f32 / self.config.height as f32,
+                Z_NEAR,
+                Z_FAR,
+            );
+            let light = Vec3::new(-0.45, 0.88, 0.42).normalized();
+            let uniform = SceneUniform {
+                view_proj: (projection * Mat4::look_at_rh(eye, target, CAMERA_UP)).to_cols_array(),
+                light_direction: [light.x, light.y, light.z, 0.0],
+                light_color: [1.0, 1.0, 1.0, 1.75],
+            };
+            self.queue
+                .write_buffer(&self.scene_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+        }
         let frame = self.surface.get_current_texture()?;
         let output_view = frame
             .texture
@@ -626,6 +662,32 @@ impl Renderer {
             self.clear_color,
             display_mode,
         );
+
+        if excavator.is_some() {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Excavator mesh pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &output_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.excavator_renderer
+                .draw(&mut pass, &self.scene_bind_group);
+        }
 
         if ui_vertex_count > 0 {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

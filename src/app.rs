@@ -1,6 +1,7 @@
 //! Window lifecycle, input handling, fixed physics stepping and FPS measurement.
 
 use crate::editor::EditorState;
+use crate::excavator::Excavator;
 use crate::hud::FpsCounter;
 use crate::particle_view::ParticleDisplayMode;
 use crate::particles::ParticleDemo;
@@ -33,11 +34,17 @@ const MIN_HEIGHT: f64 = 180.0;
 const MAX_FRAME_DELTA_SECONDS: f32 = DEFAULT_MAX_FRAME_DELTA_SECONDS;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// Legacy demo paths remain available internally for renderer and physics maintenance.
+// The only interactive scene is Excavator.
 enum DemoMode {
+    #[allow(dead_code)]
     Rigid,
+    #[allow(dead_code)]
     ParticlesCpu,
-    #[default]
+    #[allow(dead_code)]
     ParticlesGpu,
+    #[default]
+    Excavator,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,8 +57,8 @@ enum Shortcut {
 /// Maps a keyboard event to its action.
 ///
 /// Number keys `1`/`2`/`3` select the three soil display modes:
-/// `1` soil only, `2` spheres only, `3` soil and spheres. The demo backends moved to
-/// `F1`/`F2`/`F3` so they no longer shadow the display-mode shortcuts.
+/// `1` soil only, `2` spheres only, `3` soil and spheres.
+/// Legacy scene shortcuts F1/F2/F3 are intentionally unassigned.
 fn shortcut_for_key(logical_key: &Key, physical_key: PhysicalKey) -> Option<Shortcut> {
     if let Key::Character(character) = logical_key {
         let display_mode = match character.as_str() {
@@ -65,9 +72,7 @@ fn shortcut_for_key(logical_key: &Key, physical_key: PhysicalKey) -> Option<Shor
         }
     }
     match physical_key {
-        PhysicalKey::Code(KeyCode::F1) => Some(Shortcut::DemoMode(DemoMode::Rigid)),
-        PhysicalKey::Code(KeyCode::F2) => Some(Shortcut::DemoMode(DemoMode::ParticlesCpu)),
-        PhysicalKey::Code(KeyCode::F3) => Some(Shortcut::DemoMode(DemoMode::ParticlesGpu)),
+        PhysicalKey::Code(KeyCode::F4) => Some(Shortcut::DemoMode(DemoMode::Excavator)),
         PhysicalKey::Code(KeyCode::KeyR) => Some(Shortcut::Restart),
         _ => None,
     }
@@ -79,6 +84,7 @@ pub struct SimpApp {
     renderer: Option<Renderer>,
     scene: Scene,
     particles: Option<ParticleDemo>,
+    excavator: Excavator,
     mode: DemoMode,
     last_particle_mode: DemoMode,
     last_frame: Option<Instant>,
@@ -87,6 +93,7 @@ pub struct SimpApp {
     fps_counter: FpsCounter,
     editor: EditorState,
     cursor: Option<PhysicalPosition<f64>>,
+    camera_dragging: bool,
     modifiers: ModifiersState,
     occluded: bool,
     fatal_error: Option<AppError>,
@@ -148,10 +155,10 @@ impl SimpApp {
                 self.window = Some(window.clone());
                 self.renderer = Some(renderer);
                 self.particles = Some(particles);
-                self.mode = DemoMode::ParticlesGpu;
+                self.mode = DemoMode::Excavator;
                 self.last_particle_mode = self.mode;
                 eprintln!(
-                    "SIMP Engine | mode: particles (GPU) | {} particles",
+                    "SIMP Engine | mode: excavator (GPU) | {} particles",
                     particle_count
                 );
                 window.request_redraw();
@@ -193,13 +200,24 @@ impl SimpApp {
                 self.physics_clock
                     .advance(delta_seconds, || world.step(DEFAULT_FIXED_DT));
             }
+            DemoMode::Excavator => {
+                let machine = &mut self.excavator;
+                let demo = self.particles.as_mut().expect("excavator soil exists");
+                self.physics_clock.advance(delta_seconds, || {
+                    let previous = machine.clone();
+                    machine.step(DEFAULT_FIXED_DT);
+                    let bodies = machine.contact_bodies(&previous, DEFAULT_FIXED_DT);
+                    demo.step_with_bodies(&bodies, PARTICLE_STEP_SECONDS, 4);
+                });
+            }
             DemoMode::ParticlesCpu | DemoMode::ParticlesGpu => {
                 let demo = self
                     .particles
                     .as_mut()
                     .expect("particle demo exists while a particle mode is active");
-                self.particle_clock
-                    .advance(delta_seconds, || demo.step(PARTICLE_STEP_SECONDS));
+                let mut steps = 0;
+                self.particle_clock.advance(delta_seconds, || steps += 1);
+                demo.step_many(PARTICLE_STEP_SECONDS, steps);
             }
         }
         let fps = self.fps_counter.record_frame(now);
@@ -207,13 +225,36 @@ impl SimpApp {
 
         let render_result = match self.mode {
             DemoMode::Rigid => renderer.render(&self.scene, fps, scale_factor),
-            DemoMode::ParticlesCpu | DemoMode::ParticlesGpu => {
+            DemoMode::ParticlesCpu | DemoMode::ParticlesGpu | DemoMode::Excavator => {
                 let display_mode = self.editor.display_mode();
-                let overlay = self.editor.vertices(size.width, size.height, scale_factor);
+                self.editor.set_emission_progress(
+                    self.particles
+                        .as_ref()
+                        .and_then(ParticleDemo::emission_progress),
+                );
+                let mut overlay = self.editor.vertices(size.width, size.height, scale_factor);
+                overlay.extend(
+                    self.excavator
+                        .overlay(size.width, size.height, scale_factor),
+                );
                 let demo = self
                     .particles
                     .as_ref()
                     .expect("particle demo exists while a particle mode is active");
+                renderer.set_particle_visual_preset(match self.editor.preset() {
+                    simp_particles::SoilPreset::DrySoil => {
+                        crate::particle_visuals::ParticleVisualPreset::Soil
+                    }
+                    simp_particles::SoilPreset::DrySand => {
+                        crate::particle_visuals::ParticleVisualPreset::Sand
+                    }
+                    simp_particles::SoilPreset::WetSand => {
+                        crate::particle_visuals::ParticleVisualPreset::WetSand
+                    }
+                    simp_particles::SoilPreset::Gravel => {
+                        crate::particle_visuals::ParticleVisualPreset::Gravel
+                    }
+                });
                 renderer.render_particles(
                     demo.render_source(),
                     demo.render_boxes(),
@@ -221,6 +262,7 @@ impl SimpApp {
                     scale_factor,
                     &overlay,
                     display_mode,
+                    (self.mode == DemoMode::Excavator).then_some(&self.excavator),
                 )
             }
         };
@@ -253,13 +295,14 @@ impl SimpApp {
         if self.renderer.is_none() {
             return;
         }
+        self.excavator.keys.clear();
         match mode {
             DemoMode::Rigid => {
                 eprintln!("SIMP Engine | mode: rigid bodies (CPU) | 3 cubes");
                 self.editor.set_cpu_active(false);
                 self.mode = mode;
             }
-            DemoMode::ParticlesCpu | DemoMode::ParticlesGpu => {
+            DemoMode::ParticlesCpu | DemoMode::ParticlesGpu | DemoMode::Excavator => {
                 self.rebuild_particle_scene(mode);
             }
         }
@@ -275,7 +318,7 @@ impl SimpApp {
         debug_assert!(config.is_valid());
         let particles = match mode {
             DemoMode::ParticlesCpu => ParticleDemo::cpu(config),
-            DemoMode::ParticlesGpu => {
+            DemoMode::ParticlesGpu | DemoMode::Excavator => {
                 let Some(renderer) = self.renderer.as_mut() else {
                     return false;
                 };
@@ -287,6 +330,10 @@ impl SimpApp {
         debug_assert_eq!(particle_count, self.editor.particle_count());
         self.particles = Some(particles);
         self.particle_clock = Self::new_particle_clock();
+        self.physics_clock = FixedTimestep::default();
+        if mode == DemoMode::Excavator {
+            self.excavator = Excavator::default();
+        }
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.reset_particle_effects();
         }
@@ -294,16 +341,19 @@ impl SimpApp {
         self.editor.set_cpu_active(mode == DemoMode::ParticlesCpu);
         debug_assert_eq!(self.editor.cpu_active(), mode == DemoMode::ParticlesCpu);
         self.mode = mode;
-        self.last_particle_mode = mode;
+        if mode != DemoMode::Excavator {
+            self.last_particle_mode = mode;
+        }
         let backend = if mode == DemoMode::ParticlesCpu {
             "CPU"
         } else {
             "GPU"
         };
         eprintln!(
-            "SIMP Engine | mode: particles ({backend}) | {particle_count} particles | preset {} | drop {:.2} m | density {:.0} kg/m3",
+            "SIMP Engine | mode: {} ({backend}) | {particle_count} particles | preset {} | drop {:.2} m | density {:.0} kg/m3",
+            if mode == DemoMode::Excavator { "excavator" } else { "particles" },
             self.editor.preset().name(),
-            self.editor.drop_height(),
+            if mode == DemoMode::Excavator { config.drop_height } else { self.editor.drop_height() },
             config.material.density
         );
         true
@@ -314,7 +364,10 @@ impl SimpApp {
     fn select_display_mode(&mut self, display_mode: ParticleDisplayMode) {
         self.editor.set_display_mode(display_mode);
         if self.renderer.is_some()
-            && !matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu)
+            && !matches!(
+                self.mode,
+                DemoMode::ParticlesCpu | DemoMode::ParticlesGpu | DemoMode::Excavator
+            )
         {
             let backend = self.last_particle_mode;
             self.rebuild_particle_scene(backend);
@@ -348,9 +401,32 @@ impl ApplicationHandler for SimpApp {
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && !event.repeat =>
-            {
+            WindowEvent::Focused(false) => {
+                self.camera_dragging = false;
+                self.cursor = None;
+                self.excavator.keys.clear();
+                self.excavator.speed = 0.0;
+                self.last_frame = None;
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if self.mode == DemoMode::Excavator {
+                        if event.state == ElementState::Pressed {
+                            self.excavator.keys.insert(code);
+                        } else {
+                            self.excavator.keys.remove(&code);
+                        }
+                        if code == KeyCode::KeyC
+                            && event.state == ElementState::Pressed
+                            && !event.repeat
+                        {
+                            self.excavator.cab_camera = !self.excavator.cab_camera;
+                        }
+                    }
+                }
+                if event.state != ElementState::Pressed || event.repeat {
+                    return;
+                }
                 if event.logical_key == Key::Named(NamedKey::Escape) {
                     event_loop.exit();
                     return;
@@ -361,7 +437,10 @@ impl ApplicationHandler for SimpApp {
                     }
                     Some(Shortcut::DemoMode(mode)) => self.switch_mode(mode),
                     Some(Shortcut::Restart)
-                        if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) =>
+                        if matches!(
+                            self.mode,
+                            DemoMode::ParticlesCpu | DemoMode::ParticlesGpu | DemoMode::Excavator
+                        ) =>
                     {
                         // R restarts the active particle backend with the staged settings.
                         // The display mode stays live and is never reset by a restart.
@@ -371,8 +450,20 @@ impl ApplicationHandler for SimpApp {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.mode == DemoMode::Excavator && self.camera_dragging {
+                    if let (Some(previous), Some(window)) = (self.cursor, &self.window) {
+                        let scale = window.scale_factor();
+                        self.excavator.rotate_camera(
+                            ((position.x - previous.x) / scale) as f32,
+                            ((position.y - previous.y) / scale) as f32,
+                        );
+                    }
+                }
                 self.cursor = Some(position);
-                if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) {
+                if matches!(
+                    self.mode,
+                    DemoMode::ParticlesCpu | DemoMode::ParticlesGpu | DemoMode::Excavator
+                ) {
                     if let Some(window) = &self.window {
                         self.editor
                             .pointer_moved(position.x, position.y, window.scale_factor());
@@ -380,15 +471,27 @@ impl ApplicationHandler for SimpApp {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
+                self.camera_dragging = false;
                 self.cursor = None;
                 self.editor.pointer_left();
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                self.camera_dragging =
+                    self.mode == DemoMode::Excavator && state == ElementState::Pressed;
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
-                if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) {
+                if matches!(
+                    self.mode,
+                    DemoMode::ParticlesCpu | DemoMode::ParticlesGpu | DemoMode::Excavator
+                ) {
                     if let (Some(position), Some(window)) = (self.cursor, &self.window) {
                         let size = window.inner_size();
                         let outcome = self.editor.click(
@@ -406,7 +509,10 @@ impl ApplicationHandler for SimpApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if matches!(self.mode, DemoMode::ParticlesCpu | DemoMode::ParticlesGpu) {
+                if matches!(
+                    self.mode,
+                    DemoMode::ParticlesCpu | DemoMode::ParticlesGpu | DemoMode::Excavator
+                ) {
                     if let (Some(position), Some(window)) = (self.cursor, &self.window) {
                         let lines = match delta {
                             MouseScrollDelta::LineDelta(_, lines) => lines,
@@ -513,26 +619,19 @@ mod tests {
     }
 
     #[test]
-    fn function_keys_select_demo_backends_and_r_restarts() {
-        let cases = [
-            (Key::Named(NamedKey::F1), KeyCode::F1, DemoMode::Rigid),
-            (
-                Key::Named(NamedKey::F2),
-                KeyCode::F2,
-                DemoMode::ParticlesCpu,
-            ),
-            (
-                Key::Named(NamedKey::F3),
-                KeyCode::F3,
-                DemoMode::ParticlesGpu,
-            ),
-        ];
-        for (logical_key, code, demo_mode) in cases {
-            assert_eq!(
-                key_shortcut(logical_key, code),
-                Some(Shortcut::DemoMode(demo_mode))
-            );
+    fn legacy_scene_shortcuts_are_disabled_and_r_restarts() {
+        assert_eq!(DemoMode::default(), DemoMode::Excavator);
+        for (named, code) in [
+            (NamedKey::F1, KeyCode::F1),
+            (NamedKey::F2, KeyCode::F2),
+            (NamedKey::F3, KeyCode::F3),
+        ] {
+            assert_eq!(key_shortcut(Key::Named(named), code), None);
         }
+        assert_eq!(
+            key_shortcut(Key::Named(NamedKey::F4), KeyCode::F4),
+            Some(Shortcut::DemoMode(DemoMode::Excavator))
+        );
         for logical_key in [Key::Character("r".into()), Key::Character("R".into())] {
             assert_eq!(
                 key_shortcut(logical_key, KeyCode::KeyR),
