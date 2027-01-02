@@ -99,7 +99,8 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> grid_entries: array<GridEntry>;
 // One atomic state buffer keeps the backend within four storage buffers per shader stage.
 // [0, table_size) are hash heads (i32 bit patterns), then asleep flags, then quiet timers
-// (f32 bit patterns).
+// (f32 bit patterns). The final word is a one-frame "a particle woke" signal for the bond
+// wake cascade.
 @group(0) @binding(3) var<storage, read_write> state: array<atomic<u32>>;
 @group(0) @binding(4) var<uniform> params: Params;
 @group(0) @binding(5) var<storage, read> bonds: array<Bond>;
@@ -172,6 +173,10 @@ const CONTACT_CACHE_CAPACITY: u32 = 32u;
 fn contact_cache_base(index: u32) -> u32 {
     return bond_link_base() + params.counts.x * MAX_BONDS_PER_PARTICLE
         + index * (CONTACT_CACHE_CAPACITY + 1u);
+}
+
+fn wake_signal_slot() -> u32 {
+    return contact_cache_base(params.counts.x);
 }
 
 fn has_active_bond(particle: u32) -> bool {
@@ -471,6 +476,9 @@ fn static_normal_force(
 
 @compute @workgroup_size(64)
 fn clear_grid(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    if (invocation.x == 0u) {
+        atomicStore(&state[wake_signal_slot()], 0u);
+    }
     if (invocation.x >= params.counts.y) {
         return;
     }
@@ -559,6 +567,51 @@ fn wake_sleepers(@builtin(global_invocation_id) invocation: vec3<u32>) {
     if (wakes) {
         atomicStore(&state[params.counts.y + index], 0u);
         atomicStore(&state[quiet_timer_slot(index)], bitcast<u32>(0.0));
+        atomicStore(&state[wake_signal_slot()], 1u);
+    }
+}
+
+// A bonded clump is one mechanical body. `wake_sleepers` only examines grid neighbours and
+// moving bodies, so waking one grain may leave a remote end of the same bond network asleep.
+// This single workgroup walks every intact enabled bond in parallel until no more sleepers can
+// be reached from an awake endpoint. It has no fixed iteration cap: a chain of any length is
+// woken completely before `compute_forces` and `bond_forces` run. Fully sleeping bonded soil
+// leaves the wake signal clear and exits after one atomic load.
+var<workgroup> cluster_changed: atomic<u32>;
+
+@compute @workgroup_size(64)
+fn wake_bonded_clusters(@builtin(local_invocation_id) local: vec3<u32>) {
+    if (params.bonds.x == 0u
+        || params.bond_material.x <= 0.0
+        || params.bond_material.y <= 0.0
+        || atomicLoad(&state[wake_signal_slot()]) == 0u) {
+        return;
+    }
+    let active_base = bond_active_base();
+    var changed = true;
+    while (changed) {
+        if (local.x == 0u) {
+            atomicStore(&cluster_changed, 0u);
+        }
+        workgroupBarrier();
+        for (var bond_index = local.x; bond_index < params.bonds.x; bond_index = bond_index + 64u) {
+            if ((atomicLoad(&state[active_base + bond_index]) & 1u) == 0u) {
+                continue;
+            }
+            let bond = bonds[bond_index];
+            let owner_asleep = is_asleep(bond.owner);
+            let other_asleep = is_asleep(bond.other);
+            if (owner_asleep == other_asleep) {
+                continue;
+            }
+            let sleeper = select(bond.owner, bond.other, other_asleep);
+            atomicStore(&state[params.counts.y + sleeper], 0u);
+            atomicStore(&state[quiet_timer_slot(sleeper)], bitcast<u32>(0.0));
+            atomicStore(&cluster_changed, 1u);
+        }
+        workgroupBarrier();
+        changed = atomicLoad(&cluster_changed) != 0u;
+        workgroupBarrier();
     }
 }
 

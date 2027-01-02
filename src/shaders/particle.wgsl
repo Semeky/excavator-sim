@@ -289,11 +289,16 @@ fn particle_world_normal(
     appearance: Appearance,
 ) -> vec3<f32> {
     let unit = normalize(input_position);
-    let reference = select(
-        vec3<f32>(0.0, 0.0, 1.0),
-        vec3<f32>(1.0, 0.0, 0.0),
-        abs(unit.z) < 0.85,
-    );
+    // Pick the axis least aligned with `unit` so the reference is never parallel to it:
+    // the cross product then has length at least sqrt(2/3) and the tangent basis is
+    // well-defined at every pole.
+    let axis_lengths = abs(unit);
+    var reference = vec3<f32>(1.0, 0.0, 0.0);
+    if (axis_lengths.y <= axis_lengths.x && axis_lengths.y <= axis_lengths.z) {
+        reference = vec3<f32>(0.0, 1.0, 0.0);
+    } else if (axis_lengths.z <= axis_lengths.x && axis_lengths.z <= axis_lengths.y) {
+        reference = vec3<f32>(0.0, 0.0, 1.0);
+    }
     let tangent = normalize(cross(reference, unit));
     let bitangent = cross(unit, tangent);
     let epsilon = 0.06;

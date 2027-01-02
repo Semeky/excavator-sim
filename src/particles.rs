@@ -14,7 +14,7 @@ use simp_particles::{
 /// 1024-grain CPU clod, so both backends show the same bonded-soil behaviour.
 pub const GPU_PARTICLE_COUNT: usize = 2_048;
 /// Legacy default size of a CPU bonded pile, kept for benchmarks and CPU-oriented defaults.
-/// The interactive editor always builds the CPU backend from its staged particle count.
+/// The interactive editor builds the GPU excavator scene from its staged particle count.
 #[allow(dead_code)]
 pub const CPU_PARTICLE_COUNT: usize = 1_024;
 pub const PARTICLE_RADIUS: f32 = 0.065;

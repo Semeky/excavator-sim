@@ -3,8 +3,13 @@
 // visible. The skin only appears in columns with enough overlapping grains.
 
 const SOIL_GRID_SIZE: u32 = 192u;
-const SOIL_HALF_EXTENT: f32 = 4.6;
-const SOIL_CELL_SIZE: f32 = (SOIL_HALF_EXTENT * 2.0) / f32(SOIL_GRID_SIZE);
+
+struct SoilSurfaceParams {
+    grid: vec4<f32>,
+    origin: vec4<f32>,
+    surface: vec4<f32>,
+    motion: vec4<f32>,
+};
 
 struct ParticleMaterial {
     color_a: vec4<f32>,
@@ -31,6 +36,7 @@ struct ParticleFrame {
 
 @group(0) @binding(0) var<uniform> frame: ParticleFrame;
 @group(1) @binding(0) var<storage, read> surface_state: array<vec4<f32>>;
+@group(1) @binding(1) var<uniform> surface_params: SoilSurfaceParams;
 @group(2) @binding(0) var shadow_map: texture_depth_2d;
 @group(2) @binding(1) var shadow_sampler: sampler_comparison;
 
@@ -69,8 +75,9 @@ fn sample_soil_height(vertex: vec2<u32>) -> f32 {
 fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let side = SOIL_GRID_SIZE + 1u;
     let vertex = vec2<u32>(vertex_index % side, vertex_index / side);
-    let xz = (vec2<f32>(vertex) - vec2<f32>(f32(SOIL_GRID_SIZE) * 0.5))
-        * SOIL_CELL_SIZE;
+    let xz = surface_params.origin.xy
+        + (vec2<f32>(vertex) - vec2<f32>(f32(SOIL_GRID_SIZE) * 0.5))
+            * surface_params.grid.y;
     let height = sample_soil_height(vertex);
 
     var output: VertexOutput;

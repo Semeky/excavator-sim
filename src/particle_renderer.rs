@@ -27,7 +27,8 @@ use wgpu::util::{DeviceExt, DrawIndexedIndirectArgs};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADOW_MAP_SIZE: u32 = 1_024;
-const SHADOW_HALF_EXTENT: f32 = 6.5;
+const SHADOW_HALF_EXTENT: f32 =
+    crate::excavator::WORK_ZONE_HALF_EXTENT * std::f32::consts::SQRT_2 + 0.1;
 const SHADOW_TARGET_Y: f32 = 1.55;
 const SHADOW_DISTANCE: f32 = 20.0;
 const SHADOW_NEAR: f32 = 0.5;
@@ -57,7 +58,7 @@ const CULL_WORKGROUP_SIZE: u32 = 64;
 const MAX_EFFECT_FRAME_SECONDS: f32 = 0.05;
 /// Coarse renderer-owned visual soil skin. The physical DEM particles are unchanged.
 const SOIL_SURFACE_GRID_SIZE: u32 = 192;
-const SOIL_SURFACE_HALF_EXTENT: f32 = 4.6;
+const SOIL_SURFACE_HALF_EXTENT: f32 = crate::excavator::WORK_ZONE_HALF_EXTENT;
 const SOIL_SURFACE_CELL_SIZE: f32 =
     (SOIL_SURFACE_HALF_EXTENT * 2.0) / SOIL_SURFACE_GRID_SIZE as f32;
 const SOIL_SURFACE_SPLAT_RADIUS: f32 = 0.105;
@@ -77,6 +78,32 @@ const SOIL_SURFACE_INDEX_COUNT: u32 = SOIL_SURFACE_GRID_SIZE * SOIL_SURFACE_GRID
 
 fn soil_surface_ready(effect_time: f32) -> bool {
     effect_time >= SOIL_SURFACE_SETTLE_SECONDS
+}
+
+/// Snaps the tracking focus to world-aligned soil cells so a moving field never samples
+/// cells that are offset relative to the fixed world lattice.
+fn align_soil_focus(focus: [f32; 2]) -> [f32; 2] {
+    let cell = SOIL_SURFACE_CELL_SIZE;
+    [
+        (focus[0] / cell).round() * cell,
+        (focus[1] / cell).round() * cell,
+    ]
+}
+
+fn shadow_view_projection(focus: [f32; 2]) -> Mat4 {
+    let light_direction = LIGHT_DIRECTION.normalized();
+    let shadow_target = Vec3::new(focus[0], SHADOW_TARGET_Y, focus[1]);
+    let shadow_eye = shadow_target + light_direction * SHADOW_DISTANCE;
+    let shadow_view = Mat4::look_at_rh(shadow_eye, shadow_target, CAMERA_UP);
+    let shadow_projection = Mat4::orthographic_rh(
+        -SHADOW_HALF_EXTENT,
+        SHADOW_HALF_EXTENT,
+        -SHADOW_HALF_EXTENT,
+        SHADOW_HALF_EXTENT,
+        SHADOW_NEAR,
+        SHADOW_FAR,
+    );
+    shadow_projection * shadow_view
 }
 
 /// GPU hybrid soil classification (see `hybrid_compute.wgsl`).
@@ -145,6 +172,8 @@ struct ParticleFrameUniform {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct SoilSurfaceParams {
     grid: [f32; 4],
+    /// World-space x/z centre of the cell-aligned soil field and shadow orthobox.
+    origin: [f32; 4],
     surface: [f32; 4],
     /// x = frame delta seconds, y = rise rate, z = retreat rate, w = reversible soil.
     motion: [f32; 4],
@@ -220,7 +249,7 @@ const _: () = {
     assert!(std::mem::size_of::<ParticleAppearance>() == 16);
     assert!(std::mem::size_of::<DrawIndexedIndirectArgs>() == 20);
     assert!(std::mem::size_of::<DustParticleGpu>() == 64);
-    assert!(std::mem::size_of::<SoilSurfaceParams>() == 48);
+    assert!(std::mem::size_of::<SoilSurfaceParams>() == 64);
     assert!(std::mem::size_of::<HybridParamsGpu>() == 464);
     assert!(std::mem::size_of::<HybridNodeGpu>() == 24);
     assert!(std::mem::size_of::<ClodInstanceGpu>() == 96);
@@ -345,6 +374,8 @@ pub struct ParticleGpuRenderer {
     effect_time: f32,
     last_effect_instant: Option<Instant>,
     camera_override: Option<(Vec3, Vec3)>,
+    soil_focus: [f32; 2],
+    soil_state_focus: [f32; 2],
     excavatable_soil: bool,
     soil_barriers: [[[f32; 4]; 3]; 8],
 }
@@ -356,6 +387,10 @@ impl ParticleGpuRenderer {
 
     pub fn set_soil_barriers(&mut self, machine: Option<&crate::excavator::Excavator>) {
         self.soil_barriers = [[[0.0; 4]; 3]; 8];
+        let focus = machine
+            .map(|machine| [machine.position.x, machine.position.z])
+            .unwrap_or([0.0, 0.0]);
+        self.soil_focus = align_soil_focus(focus);
         if let Some(machine) = machine {
             for (out, (pose, half)) in self.soil_barriers.iter_mut().zip(machine.contact_boxes()) {
                 let c = pose.translation;
@@ -563,7 +598,14 @@ impl ParticleGpuRenderer {
         let soil_surface_draw_layout = bind_group_layout(
             &device,
             "Soil surface draw storage layout",
-            &[storage_entry(0, wgpu::ShaderStages::VERTEX, true)],
+            &[
+                storage_entry(0, wgpu::ShaderStages::VERTEX, true),
+                uniform_entry(
+                    1,
+                    wgpu::ShaderStages::VERTEX,
+                    size_of::<SoilSurfaceParams>() as u64,
+                ),
+            ],
         );
         // Hybrid compute layouts. Every entry point uses at most five storage buffers,
         // which fits the device limits requested by the DEM compute path.
@@ -1269,6 +1311,7 @@ impl ParticleGpuRenderer {
                 SOIL_SURFACE_CELL_SIZE.recip(),
                 SOIL_SURFACE_SPLAT_RADIUS,
             ],
+            origin: [0.0; 4],
             surface: [SOIL_SURFACE_TOP_FRACTION, 0.0, SOIL_SURFACE_MAX_SPEED, 0.0],
             motion: [0.0, SOIL_SURFACE_RISE_RATE, SOIL_SURFACE_FALL_RATE, 0.0],
         };
@@ -1295,10 +1338,16 @@ impl ParticleGpuRenderer {
         let soil_surface_draw_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Soil surface draw bind group"),
             layout: &soil_surface_draw_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: soil_surface_state_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: soil_surface_state_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: soil_surface_params_buffer.as_entire_binding(),
+                },
+            ],
         });
 
         let hybrid_params_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1488,6 +1537,8 @@ impl ParticleGpuRenderer {
             effect_time: 0.0,
             last_effect_instant: None,
             camera_override: None,
+            soil_focus: [0.0, 0.0],
+            soil_state_focus: [0.0, 0.0],
             excavatable_soil: false,
             soil_barriers: [[[0.0; 4]; 3]; 8],
         }
@@ -1562,6 +1613,7 @@ impl ParticleGpuRenderer {
         }
         self.last_particle_count = Some(particle_count);
         let resetting = self.pending_reset;
+        let soil_focus_changed = self.soil_focus != self.soil_state_focus;
         if resetting {
             self.pending_reset = false;
             self.frame_counter = 0;
@@ -1596,6 +1648,7 @@ impl ParticleGpuRenderer {
                 SOIL_SURFACE_CELL_SIZE.recip(),
                 SOIL_SURFACE_SPLAT_RADIUS,
             ],
+            origin: [self.soil_focus[0], self.soil_focus[1], 0.0, 0.0],
             surface: [
                 SOIL_SURFACE_TOP_FRACTION,
                 particle_count as f32,
@@ -1907,9 +1960,10 @@ impl ParticleGpuRenderer {
         );
         encoder.clear_buffer(&self.soil_surface_heights_buffer, 0, None);
         encoder.clear_buffer(&self.soil_surface_density_buffer, 0, None);
-        if resetting || !hybrid_enabled {
+        if resetting || !hybrid_enabled || soil_focus_changed {
             encoder.clear_buffer(&self.soil_surface_state_buffer, 0, None);
         }
+        self.soil_state_focus = self.soil_focus;
 
         if particle_count > 0 {
             let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -2262,18 +2316,7 @@ impl ParticleGpuRenderer {
         let camera_up = camera_right.cross(forward).normalized();
 
         let light_direction = LIGHT_DIRECTION.normalized();
-        let shadow_target = Vec3::new(0.0, SHADOW_TARGET_Y, 0.0);
-        let shadow_eye = shadow_target + light_direction * SHADOW_DISTANCE;
-        let shadow_view = Mat4::look_at_rh(shadow_eye, shadow_target, CAMERA_UP);
-        let shadow_projection = Mat4::orthographic_rh(
-            -SHADOW_HALF_EXTENT,
-            SHADOW_HALF_EXTENT,
-            -SHADOW_HALF_EXTENT,
-            SHADOW_HALF_EXTENT,
-            SHADOW_NEAR,
-            SHADOW_FAR,
-        );
-        let shadow_view_proj = shadow_projection * shadow_view;
+        let shadow_view_proj = shadow_view_projection(self.soil_focus);
 
         let pixels_per_radian = projection.to_cols_array()[1][1] * height as f32 * 0.5;
         ParticleFrameUniform {
@@ -2756,7 +2799,8 @@ mod tests {
     fn profile_excavator_scene() {
         use crate::excavator::Excavator;
         use crate::excavator_renderer::ExcavatorRenderer;
-        let (device, queue) = test_device().expect("benchmark needs a GPU");
+        let (device, queue) =
+            test_device("full excavator DEM+render benchmark").expect("benchmark needs a GPU");
         let format = wgpu::TextureFormat::Bgra8UnormSrgb;
         let mut renderer = ParticleGpuRenderer::new(&device, &queue, format);
         let frame = offscreen_frame(&device, 1280, 720);
@@ -2911,7 +2955,7 @@ mod tests {
     #[test]
     #[ignore = "8192 live GPU deposition plus renderer benchmark"]
     fn profile_gpu_deposition_8192() {
-        let (device, queue) = test_device().expect("GPU required");
+        let (device, queue) = test_device("8192-grain deposition benchmark").expect("GPU required");
         let mut renderer =
             ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
         let frame = offscreen_frame(&device, 1280, 720);
@@ -3023,7 +3067,8 @@ mod tests {
     #[test]
     #[ignore = "manual 1280x720 render benchmark; run release with --nocapture"]
     fn profile_sparse_grain_render() {
-        let (device, queue) = test_device().expect("benchmark needs a GPU");
+        let (device, queue) =
+            test_device("sparse-grain render benchmark").expect("benchmark needs a GPU");
         let mut renderer =
             ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
         let frame = offscreen_frame(&device, 1280, 720);
@@ -3202,22 +3247,31 @@ mod tests {
         }
     }
 
-    fn test_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    fn test_device(label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::from_env_or_default());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        }))
-        .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+            .ok()
+        else {
+            simp_particles::gpu::test_support::allow_skip(label, "no compute adapter");
+            return None;
+        };
+        let Some(device) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("SIMP Engine visual-surface test device"),
             required_features: wgpu::Features::empty(),
             required_limits: simp_particles::gpu::compute_device_limits(&adapter),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .ok()
+        .ok() else {
+            simp_particles::gpu::test_support::allow_skip(label, "no compute device");
+            return None;
+        };
+        Some(device)
     }
 
     fn read_u32(device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer) -> Vec<u32> {
@@ -3249,8 +3303,7 @@ mod tests {
 
     #[test]
     fn visual_soil_surface_is_populated_by_slow_settled_grains() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping visual soil-surface test");
+        let Some((device, queue)) = test_device("visual soil-surface test") else {
             return;
         };
         let mut renderer =
@@ -3347,6 +3400,97 @@ mod tests {
             "no column reached the visual visibility threshold"
         );
         assert!(max_height > 0.04, "soil surface lies below the grains");
+    }
+
+    #[test]
+    fn gpu_soil_surface_follows_machine_focus_and_discards_old_history() {
+        use crate::excavator::Excavator;
+
+        let Some((device, queue)) = test_device("moving soil-surface focus test") else {
+            return;
+        };
+        let mut renderer =
+            ParticleGpuRenderer::new(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb);
+        let frame = offscreen_frame(&device, 256, 256);
+        let mut particles =
+            simp_particles::pour_pile(1_024, 0.065, &simp_particles::SoilMaterial::default(), 0.0);
+        let place = |particles: &mut [Particle], center: Vec3, spacing: f32| {
+            for (index, particle) in particles.iter_mut().enumerate() {
+                particle.position = [
+                    center.x + (index % 32) as f32 * spacing - 16.0 * spacing,
+                    0.065,
+                    center.z + (index / 32) as f32 * spacing - 16.0 * spacing,
+                ];
+                particle.velocity = [0.0; 3];
+            }
+        };
+
+        let mut machine = Excavator {
+            position: Vec3::new(6.0, 0.0, -5.0),
+            ..Excavator::default()
+        };
+        let old_focus = align_soil_focus([machine.position.x, machine.position.z]);
+        place(&mut particles, machine.position, 0.105);
+        renderer.set_excavatable_soil(true);
+        renderer.set_soil_barriers(Some(&machine));
+        renderer.last_particle_count = Some(particles.len());
+        renderer.pending_reset = false;
+        renderer.effect_time = SOIL_SURFACE_SETTLE_SECONDS + 0.1;
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        let density = read_u32(&device, &queue, &renderer.soil_surface_density_buffer);
+        let occupied_first = density.iter().filter(|value| **value > 0).count();
+        assert!(
+            occupied_first > 1_500,
+            "the tracked field did not follow the machine to its far work position"
+        );
+        let state = read_typed::<[f32; 4]>(&device, &queue, &renderer.soil_surface_state_buffer);
+        let stale_slot = state
+            .iter()
+            .enumerate()
+            .find_map(|(slot, cell)| {
+                let col = (slot % SOIL_SURFACE_GRID_SIZE as usize) as i32;
+                let row = (slot / SOIL_SURFACE_GRID_SIZE as usize) as i32;
+                (cell[1] > 0.5 && ((col - 96).abs() > 8 || (row - 96).abs() > 8)).then_some(slot)
+            })
+            .expect("the first focus did not build soil history away from the centre");
+        assert!(
+            state[stale_slot][1] > 0.5,
+            "the first focus did not build soil history to discard"
+        );
+
+        machine.position.x += 2.0;
+        let new_focus = align_soil_focus([machine.position.x, machine.position.z]);
+        assert_ne!(old_focus, new_focus);
+        place(&mut particles, machine.position, 0.01);
+        renderer.set_soil_barriers(Some(&machine));
+        // This test isolates the visual heightfield; bucket/chassis occlusion is covered by
+        // the dedicated steel-barrier regression.
+        renderer.soil_barriers = [[[0.0; 4]; 3]; 8];
+        render_test_frame(
+            &device,
+            &queue,
+            &mut renderer,
+            &particles,
+            &frame,
+            ParticleDisplayMode::Soil,
+        );
+        let state = read_typed::<[f32; 4]>(&device, &queue, &renderer.soil_surface_state_buffer);
+        assert!(
+            state[stale_slot][1] < 0.01,
+            "soil history survived a focus shift at a cell that no grain occupies"
+        );
+        let center_slot = 96 * SOIL_SURFACE_GRID_SIZE as usize + 96;
+        assert!(
+            state[center_slot][1] > 0.5,
+            "the new focus did not start empty and fill from current grains"
+        );
     }
 
     // ------------------------------------------------------------------------------------
@@ -3488,6 +3632,322 @@ mod tests {
         read_u32(device, queue, buffer)[1]
     }
 
+    const NORMAL_PROBE_PARTICLE: &str = r#"
+struct NormalProbe {
+    position: vec4<f32>,
+    normal: vec4<f32>,
+};
+@group(0) @binding(2) var<storage, read_write> normal_probe: array<NormalProbe>;
+
+@compute @workgroup_size(1)
+fn probe_particle_normals() {
+    let axes = array<vec3<f32>, 6>(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(-1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, -1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(0.0, 0.0, -1.0),
+    );
+    let tilts = array<vec3<f32>, 4>(
+        vec3<f32>(0.0, 0.0, 0.0),
+        vec3<f32>(0.03, 0.04, 0.05),
+        vec3<f32>(-0.06, 0.02, -0.03),
+        vec3<f32>(0.01, -0.07, 0.02),
+    );
+    let particle = Particle(
+        vec3<f32>(0.0),
+        1.0,
+        vec3<f32>(0.0),
+        1.0,
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        vec3<f32>(0.0),
+        7u,
+    );
+    var output = 0u;
+    for (var sample = 0u; sample < 2u; sample = sample + 1u) {
+        let appearance = Appearance(
+            0x12345678u + sample * 0x1000u,
+            sample * 2u,
+            1.0,
+            1.0,
+        );
+        for (var a = 0u; a < 6u; a = a + 1u) {
+            for (var t = 0u; t < 4u; t = t + 1u) {
+                let unit = normalize(axes[a] + tilts[t]);
+                let local = particle_local_position(unit, particle.clump_seed, appearance);
+                let world = particle_world_position(local, particle, appearance);
+                let normal = particle_world_normal(unit, unit, particle, appearance);
+                normal_probe[output] = NormalProbe(
+                    vec4<f32>(world, length(world)),
+                    vec4<f32>(normal, length(normal)),
+                );
+                output = output + 1u;
+            }
+        }
+    }
+}
+"#;
+
+    const NORMAL_PROBE_CLOD: &str = r#"
+struct NormalProbe {
+    position: vec4<f32>,
+    normal: vec4<f32>,
+};
+@group(0) @binding(2) var<storage, read_write> normal_probe: array<NormalProbe>;
+
+@compute @workgroup_size(1)
+fn probe_clod_normals() {
+    let axes = array<vec3<f32>, 6>(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(-1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, -1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(0.0, 0.0, -1.0),
+    );
+    let tilts = array<vec3<f32>, 4>(
+        vec3<f32>(0.0, 0.0, 0.0),
+        vec3<f32>(0.03, 0.04, 0.05),
+        vec3<f32>(-0.06, 0.02, -0.03),
+        vec3<f32>(0.01, -0.07, 0.02),
+    );
+    let instance = ClodInstance(
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+        vec4<f32>(1.0, 0.0, 0.0, 1.0),
+        vec4<f32>(0.0, 1.0, 0.0, 1.0),
+        vec4<f32>(0.0, 0.0, 1.0, 1.0),
+        vec4<u32>(7u, 0u, 0u, 0u),
+        vec4<f32>(0.0),
+    );
+    var output = 0u;
+    for (var a = 0u; a < 6u; a = a + 1u) {
+        for (var t = 0u; t < 4u; t = t + 1u) {
+            let unit = normalize(axes[a] + tilts[t]);
+            let surface = clod_surface(unit, instance, 7u);
+            let world = clod_world_position(surface.local, instance);
+            let normal = clod_world_normal(surface.normal, instance);
+            normal_probe[output] = NormalProbe(
+                vec4<f32>(world, length(world)),
+                vec4<f32>(normal, length(normal)),
+            );
+            output = output + 1u;
+        }
+    }
+}
+"#;
+
+    fn run_normal_probe(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: String,
+        entry_point: &str,
+        output_count: usize,
+    ) -> Vec<[f32; 8]> {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Normal-basis probe"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let output_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Normal-basis probe output layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Normal-basis probe pipeline layout"),
+            bind_group_layouts: &[&output_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Normal-basis probe pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let output = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Normal-basis probe output"),
+            size: (output_count * size_of::<[f32; 8]>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Normal-basis probe bind group"),
+            layout: &output_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 2,
+                resource: output.as_entire_binding(),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::PollType::Wait).expect("GPU wait failed");
+        read_typed::<[f32; 8]>(device, queue, &output)
+    }
+
+    #[test]
+    fn work_zone_field_and_shadow_follow_machine_and_cover_contact_boxes() {
+        use crate::excavator::{Excavator, DRIVE_LIMIT, WORK_ZONE_HALF_EXTENT};
+        let positions = [
+            [0.0, 0.0],
+            [DRIVE_LIMIT, DRIVE_LIMIT],
+            [-DRIVE_LIMIT, DRIVE_LIMIT],
+            [DRIVE_LIMIT, -DRIVE_LIMIT],
+            [-DRIVE_LIMIT, -DRIVE_LIMIT],
+        ];
+        let headings = [
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+            3.0 * std::f32::consts::FRAC_PI_2,
+        ];
+        for [x, z] in positions {
+            for heading in headings {
+                for boom in 0..=6 {
+                    for stick in 0..=6 {
+                        for bucket in 0..=6 {
+                            let machine = Excavator {
+                                position: Vec3::new(x, 0.0, z),
+                                heading,
+                                boom: -0.9 + 1.45 * boom as f32 / 6.0,
+                                stick: -1.3 + 1.85 * stick as f32 / 6.0,
+                                bucket: -1.35 + 2.5 * bucket as f32 / 6.0,
+                                ..Excavator::default()
+                            };
+                            let focus = align_soil_focus([machine.position.x, machine.position.z]);
+                            let shadow = shadow_view_projection(focus);
+                            for (pose, half) in machine.contact_boxes() {
+                                for sx in [-1.0, 1.0] {
+                                    for sy in [-1.0, 1.0] {
+                                        for sz in [-1.0, 1.0] {
+                                            let world = pose.point(Vec3::new(
+                                                half.x * sx,
+                                                half.y * sy,
+                                                half.z * sz,
+                                            ));
+                                            assert!(
+                                                (world.x - focus[0]).abs()
+                                                    <= WORK_ZONE_HALF_EXTENT + 1.0e-4
+                                                    && (world.z - focus[1]).abs()
+                                                        <= WORK_ZONE_HALF_EXTENT + 1.0e-4,
+                                                "contact box left the soil field at position {:?}, heading {heading}: {world:?}",
+                                                [x, z]
+                                            );
+                                            let clip = shadow * [world.x, world.y, world.z, 1.0];
+                                            let ndc = [
+                                                clip[0] / clip[3],
+                                                clip[1] / clip[3],
+                                                clip[2] / clip[3],
+                                            ];
+                                            assert!(
+                                                clip[3] > 0.0
+                                                    && ndc[0].abs() <= 1.0 + 1.0e-4
+                                                    && ndc[1].abs() <= 1.0 + 1.0e-4
+                                                    && (-1.0e-4..=1.0 + 1.0e-4).contains(&ndc[2]),
+                                                "contact box left the shadow orthobox at position {:?}, heading {heading}: ndc {ndc:?}",
+                                                [x, z]
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_normals_are_finite_and_outward_at_every_pole() {
+        let Some((device, queue)) = test_device("normal-basis GPU test") else {
+            return;
+        };
+        let particle_source = format!(
+            "{}\n{}",
+            include_str!("shaders/particle.wgsl"),
+            NORMAL_PROBE_PARTICLE
+        );
+        let particle_samples = run_normal_probe(
+            &device,
+            &queue,
+            particle_source,
+            "probe_particle_normals",
+            48,
+        );
+        for (index, sample) in particle_samples.iter().enumerate() {
+            let position = [sample[0], sample[1], sample[2]];
+            let normal = [sample[4], sample[5], sample[6]];
+            assert!(
+                sample.iter().all(|value| value.is_finite()),
+                "particle sample {index} produced a non-finite position or normal: {sample:?}"
+            );
+            assert!(
+                (0.40..=1.02).contains(&sample[3]),
+                "particle sample {index} collapsed or escaped its contact-proxy silhouette: radius {}",
+                sample[3]
+            );
+            assert!(
+                (sample[7] - 1.0).abs() < 1.0e-3,
+                "particle sample {index} is not a unit normal: {}",
+                sample[7]
+            );
+            let outward =
+                position[0] * normal[0] + position[1] * normal[1] + position[2] * normal[2];
+            assert!(
+                outward > 0.0,
+                "particle sample {index} normal points into the grain: {outward}"
+            );
+        }
+
+        let clod_source = format!(
+            "{}\n{}\n{}",
+            include_str!("shaders/soil_barrier.wgsl"),
+            include_str!("shaders/hybrid_clod.wgsl"),
+            NORMAL_PROBE_CLOD
+        );
+        let clod_samples = run_normal_probe(&device, &queue, clod_source, "probe_clod_normals", 24);
+        for (index, sample) in clod_samples.iter().enumerate() {
+            let position = [sample[0], sample[1], sample[2]];
+            let normal = [sample[4], sample[5], sample[6]];
+            assert!(
+                sample.iter().all(|value| value.is_finite()),
+                "clod sample {index} produced a non-finite position or normal: {sample:?}"
+            );
+            assert!(
+                (0.75..=1.25).contains(&sample[3]),
+                "clod sample {index} collapsed or inflated the silhouette: radius {}",
+                sample[3]
+            );
+            assert!(
+                (sample[7] - 1.0).abs() < 1.0e-3,
+                "clod sample {index} is not a unit normal: {}",
+                sample[7]
+            );
+            let outward =
+                position[0] * normal[0] + position[1] * normal[1] + position[2] * normal[2];
+            assert!(
+                outward > 0.0,
+                "clod sample {index} normal points into the clod: {outward}"
+            );
+        }
+    }
+
     #[test]
     fn hybrid_parameters_are_consistent_with_the_shader_contract() {
         let params = hybrid_params_for(16_384);
@@ -3520,8 +3980,7 @@ mod tests {
 
     #[test]
     fn gpu_display_modes_render_only_their_selected_layers() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping display-mode layer test");
+        let Some((device, queue)) = test_device("display-mode layer test") else {
             return;
         };
         let mut renderer =
@@ -3647,8 +4106,7 @@ mod tests {
 
     #[test]
     fn hybrid_gpu_classifies_dense_clods_and_sparse_billboards_from_live_positions() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping hybrid classification test");
+        let Some((device, queue)) = test_device("hybrid classification test") else {
             return;
         };
         let mut renderer =
@@ -3860,8 +4318,7 @@ mod tests {
 
     #[test]
     fn hybrid_gpu_airborne_clods_become_soil_on_contact_without_a_blended_pose() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping clod landing test");
+        let Some((device, queue)) = test_device("clod landing test") else {
             return;
         };
         let mut renderer =
@@ -3999,7 +4456,7 @@ mod tests {
 
     #[test]
     fn steel_separates_bucket_soil_from_ground_skin_and_clods() {
-        let Some((device, queue)) = test_device() else {
+        let Some((device, queue)) = test_device("steel-separated soil test") else {
             return;
         };
         let mut renderer =
@@ -4136,8 +4593,7 @@ mod tests {
 
     #[test]
     fn excavator_soil_keeps_realistic_surface_and_lifted_clods_without_ghost_columns() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping excavatable soil test");
+        let Some((device, queue)) = test_device("excavatable soil test") else {
             return;
         };
         let mut renderer =
@@ -4249,8 +4705,7 @@ mod tests {
 
     #[test]
     fn hybrid_gpu_impact_crumbs_emit_from_velocity_change_and_clear_on_reset() {
-        let Some((device, queue)) = test_device() else {
-            eprintln!("no compute adapter; skipping hybrid crumb test");
+        let Some((device, queue)) = test_device("hybrid crumb test") else {
             return;
         };
         let mut renderer =
